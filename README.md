@@ -57,3 +57,16 @@ cargo test --workspace
 
 `agent-runtime` is additionally guarded against provider, filesystem,
 environment, process, database, and product dependencies.
+
+Run a complete offline example with:
+
+```bash
+cargo run -p agent-runtime-testkit --example mock_chat
+```
+
+The provider-only network example uses `OPENAI_API_KEY` plus optional
+`OPENAI_BASE_URL` and `OPENAI_MODEL`:
+
+```bash
+cargo run -p agent-provider-openai --example openai_chat
+```

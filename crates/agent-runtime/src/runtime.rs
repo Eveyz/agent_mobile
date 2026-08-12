@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_protocol::{
     ApprovalChoice, ApprovalRequest, ContextRequest, ErrorCode, EventEnvelope, FunctionCall,
@@ -19,6 +19,35 @@ use crate::{
 };
 
 const EVENT_CAPACITY: usize = 1024;
+
+pub trait IdGenerator: Send + Sync {
+    fn next_id(&self, kind: &str) -> String;
+}
+
+pub struct ProcessIdGenerator {
+    prefix: String,
+    counter: AtomicU64,
+}
+
+impl Default for ProcessIdGenerator {
+    fn default() -> Self {
+        let epoch_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        Self {
+            prefix: format!("{epoch_nanos:032x}"),
+            counter: AtomicU64::new(1),
+        }
+    }
+}
+
+impl IdGenerator for ProcessIdGenerator {
+    fn next_id(&self, kind: &str) -> String {
+        let value = self.counter.fetch_add(1, Ordering::Relaxed);
+        format!("{kind}-{}-{value:016x}", self.prefix)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -51,6 +80,7 @@ struct RuntimeDependencies {
     tools: Arc<dyn ToolHost>,
     context: Arc<dyn ContextProvider>,
     policy: Arc<dyn ToolPolicy>,
+    ids: Arc<dyn IdGenerator>,
     config: RuntimeConfig,
 }
 
@@ -65,6 +95,7 @@ pub struct AgentRuntimeBuilder {
     context: Arc<dyn ContextProvider>,
     policy: Arc<dyn ToolPolicy>,
     config: Option<RuntimeConfig>,
+    ids: Arc<dyn IdGenerator>,
 }
 
 impl AgentRuntime {
@@ -75,6 +106,7 @@ impl AgentRuntime {
             context: Arc::new(EmptyContextProvider),
             policy: Arc::new(AllowAllPolicy),
             config: None,
+            ids: Arc::new(ProcessIdGenerator::default()),
         }
     }
 
@@ -94,7 +126,7 @@ impl AgentRuntime {
             .as_ref()
             .map(|snapshot| snapshot.run_id.clone())
             .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            .unwrap_or_else(|| self.dependencies.ids.next_id("run"));
         let session_id = request.session_id.clone().or_else(|| {
             seed.as_ref()
                 .and_then(|snapshot| snapshot.session_id.clone())
@@ -228,6 +260,16 @@ impl AgentRuntimeBuilder {
         self
     }
 
+    pub fn id_generator<T: IdGenerator + 'static>(mut self, ids: T) -> Self {
+        self.ids = Arc::new(ids);
+        self
+    }
+
+    pub fn id_generator_shared(mut self, ids: Arc<dyn IdGenerator>) -> Self {
+        self.ids = ids;
+        self
+    }
+
     pub fn build(self) -> Result<AgentRuntime, RuntimeError> {
         let model = self.model.ok_or_else(|| {
             runtime_error(
@@ -256,6 +298,7 @@ impl AgentRuntimeBuilder {
                 tools: self.tools,
                 context: self.context,
                 policy: self.policy,
+                ids: self.ids,
                 config,
             },
         })
@@ -438,7 +481,7 @@ impl Worker {
             metadata: self.metadata.clone(),
         };
 
-        let message_id = uuid::Uuid::new_v4().to_string();
+        let message_id = self.dependencies.ids.next_id("message");
         let mut attempts = 0;
         let mut emitted = false;
         let mut text = String::new();
@@ -518,7 +561,7 @@ impl Worker {
             .into_iter()
             .map(|(_, partial)| ToolCall {
                 id: if partial.id.is_empty() {
-                    uuid::Uuid::new_v4().to_string()
+                    self.dependencies.ids.next_id("call")
                 } else {
                     partial.id
                 },
@@ -674,7 +717,7 @@ impl Worker {
         call: ToolCall,
         reason: String,
     ) -> Result<bool, RuntimeError> {
-        let prompt_id = uuid::Uuid::new_v4().to_string();
+        let prompt_id = self.dependencies.ids.next_id("approval");
         let request = ApprovalRequest {
             prompt_id: prompt_id.clone(),
             tool_call: call,
@@ -725,7 +768,7 @@ impl Worker {
         mut request: agent_protocol::InputRequest,
     ) -> Result<serde_json::Value, RuntimeError> {
         if request.prompt_id.is_empty() {
-            request.prompt_id = uuid::Uuid::new_v4().to_string();
+            request.prompt_id = self.dependencies.ids.next_id("input");
         }
         let prompt_id = request.prompt_id.clone();
         self.transition(RunState::AwaitingInput).await;
@@ -833,7 +876,7 @@ impl Worker {
         }
         let _ = self.events.send(EventEnvelope {
             sequence,
-            event_id: uuid::Uuid::new_v4().to_string(),
+            event_id: format!("{}:{sequence}", self.run_id),
             run_id: self.run_id.clone(),
             session_id: self.session_id.clone(),
             event,
@@ -856,7 +899,7 @@ impl Worker {
         }
         let _ = self.events.send(EventEnvelope {
             sequence,
-            event_id: uuid::Uuid::new_v4().to_string(),
+            event_id: format!("{}:{sequence}", self.run_id),
             run_id: self.run_id.clone(),
             session_id: self.session_id.clone(),
             event: RuntimeEvent::CheckpointUpdated,

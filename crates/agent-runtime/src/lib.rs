@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 mod runtime;
 
 pub use runtime::{AgentRuntime, AgentRuntimeBuilder, RunHandle, RuntimeConfig};
+pub use runtime::{IdGenerator, ProcessIdGenerator};
 
 pub type ModelStream =
     Pin<Box<dyn Stream<Item = Result<ModelStreamEvent, RuntimeError>> + Send + 'static>>;
