@@ -188,7 +188,6 @@ pub struct Subagent {
     context: Context,
     registry: ToolRegistry,
     permission_policy: crate::permission::PermissionPolicy,
-    hook_registry: Arc<parking_lot::Mutex<crate::hooks::HookRegistry>>,
     /// Per-agent memory store (PLAN-0009). When set, memories are injected
     /// before execution and persisted after.
     memory_store: Option<Arc<AgentMemoryStore>>,
@@ -254,7 +253,6 @@ impl Subagent {
             context,
             registry,
             permission_policy,
-            hook_registry: Arc::new(parking_lot::Mutex::new(crate::hooks::HookRegistry::new())),
             memory_store: None,
             memory_identity: None,
             session_id: None,
@@ -616,10 +614,12 @@ impl Subagent {
                     .cancel_token
                     .clone()
                     .unwrap_or_else(|| tokio_util::sync::CancellationToken::new());
+                let tool_host = crate::tool_host::BorrowedLegacyToolHost::new(&self.registry);
+                let tool_definitions = self.registry.tool_definitions();
                 let mut orchestrator = crate::runtime::tool_orchestrator::ToolOrchestrator {
-                    registry: &self.registry,
+                    tool_host: &tool_host,
+                    tool_definitions: &tool_definitions,
                     permission_policy: &mut self.permission_policy,
-                    hook_registry: self.hook_registry.clone(),
                     tool_execution_mode: crate::types::ToolExecutionMode::Sequential,
                     cancel_token: cancel,
                     lifetime_cancel: None,
@@ -691,20 +691,20 @@ impl Subagent {
             // the UI tool block never flips out of its "active" (spinning)
             // state. (executor::execute_tools does not emit ToolExecutionEnd
             // itself; it is emitted by the caller, mirroring agent/mod.rs.)
-            for (call, result) in tool_calls.iter().zip(&results) {
-                let is_error = crate::runtime::execution::tool_result_is_error(result);
+            for (call, outcome) in tool_calls.iter().zip(&results) {
+                let is_error = !matches!(outcome.kind, agent_protocol::ToolOutcomeKind::Success);
                 if let Some(ref tx) = event_sender {
                     let _ = tx.send(AgentEvent::SubagentToolEnd {
                         subagent_id: self.id.clone(),
                         tool_call_id: call.id.clone(),
                         tool_name: call.function.name.clone(),
-                        result: result.clone(),
+                        result: outcome.content.clone(),
                         is_error,
                     });
                 }
                 self.context.add(Message::tool(
                     call.id.clone(),
-                    result.clone(),
+                    outcome.content.clone(),
                     Some(call.function.name.clone()),
                 ));
                 self.checkpoint_transcript(None);

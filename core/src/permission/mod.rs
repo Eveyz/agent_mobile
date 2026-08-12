@@ -287,11 +287,32 @@ impl PermissionPolicy {
 
     // ── Main check method ────────────────────────────────────────
 
-    /// Check permission for a tool invocation.
-    ///
-    /// Returns `Allow`, `Deny(reason)`, or `Ask(reason, prompt)`.
-    /// `tool_input_json` is the raw tool arguments as a JSON string.
-    /// `command` is extracted for `shell`; `path` for file ops; `host` for network.
+    /// Check a provider-neutral tool invocation. Runtime orchestration uses
+    /// this entry point so it never needs to understand shell syntax, paths,
+    /// hosts, or any other host-specific capability.
+    pub fn check_tool(
+        &mut self,
+        tool_name: &str,
+        tool_input_json: &str,
+        capabilities: &[crate::types::ToolCapability],
+    ) -> PermissionDecision {
+        let danger = capabilities
+            .iter()
+            .map(|capability| match capability {
+                crate::types::ToolCapability::Read => DangerLevel::ReadOnly,
+                crate::types::ToolCapability::Write => DangerLevel::ReadWrite,
+                crate::types::ToolCapability::Network => DangerLevel::Network,
+                crate::types::ToolCapability::Execute => DangerLevel::System,
+                crate::types::ToolCapability::Destructive => DangerLevel::Destructive,
+            })
+            .max()
+            .unwrap_or(DangerLevel::ReadOnly);
+        self.check_scoped_with_danger(tool_name, tool_input_json, None, &[], None, None, danger)
+    }
+
+    /// Legacy compatibility entry point. Product adapters should translate
+    /// their platform-specific semantics into generic capabilities instead.
+    #[cfg(test)]
     pub fn check(
         &mut self,
         tool_name: &str,
@@ -306,6 +327,7 @@ impl PermissionPolicy {
 
     /// Check a fully extracted invocation using the same cwd that execution
     /// will use. Every path is sandboxed and every rule dimension is matched.
+    #[cfg(test)]
     pub fn check_scoped(
         &mut self,
         tool_name: &str,
@@ -316,7 +338,27 @@ impl PermissionPolicy {
         working_dir: Option<&str>,
     ) -> PermissionDecision {
         let danger = self.danger_level_for(tool_name, tool_input_json, command);
+        self.check_scoped_with_danger(
+            tool_name,
+            tool_input_json,
+            command,
+            paths,
+            host,
+            working_dir,
+            danger,
+        )
+    }
 
+    fn check_scoped_with_danger(
+        &mut self,
+        tool_name: &str,
+        tool_input_json: &str,
+        command: Option<&str>,
+        paths: &[&str],
+        host: Option<&str>,
+        working_dir: Option<&str>,
+        danger: DangerLevel,
+    ) -> PermissionDecision {
         // Pre-layer: Sandbox — paths outside the sandbox are hard-denied.
         // This is a security boundary: it is enforced before everything else
         // (including Yolo mode and the whitelist) so a sandboxed agent can never
@@ -339,8 +381,7 @@ impl PermissionPolicy {
         // Whether a built-in safety rule unconditionally denies this call
         // (currently: destructive shell commands). Such denies must not be
         // bypassed by `auto_allow_up_to` — they are evaluated below at Layer 5.
-        let builtin_deny = crate::runtime::platform_shell::is_shell_tool(tool_name)
-            && danger == DangerLevel::Destructive;
+        let builtin_deny = danger == DangerLevel::Destructive;
 
         // Layer 0: Yolo mode — everything allowed
         if self.mode == PermissionMode::Yolo {
@@ -637,6 +678,7 @@ impl PermissionPolicy {
     // ── Helpers ──────────────────────────────────────────────────
 
     /// Determine the danger level for a tool call based on name + input.
+    #[cfg(test)]
     pub fn danger_level_for(
         &self,
         tool_name: &str,

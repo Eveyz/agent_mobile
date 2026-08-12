@@ -17,7 +17,9 @@ pub mod webfetch;
 pub mod write_file;
 
 use crate::memory::MemoryManager;
-use crate::types::{EventSender, FunctionSchema, ToolCall, ToolDefinition, ToolExecutionMode};
+use crate::types::{
+    EventSender, FunctionSchema, ToolCall, ToolCapability, ToolDefinition, ToolExecutionMode,
+};
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -192,6 +194,7 @@ impl ToolRegistry {
                     description: t.description().to_string(),
                     parameters: canonicalize_json_object(&t.parameters_schema()),
                 },
+                capabilities: legacy_tool_capabilities(t.name()),
             })
             .collect();
         defs.sort_by(|a, b| a.function.name.cmp(&b.function.name));
@@ -333,6 +336,19 @@ impl ToolRegistry {
                 self.tools.remove(&internal);
             }
         }
+    }
+}
+
+/// Compatibility metadata for built-in tools. The extracted runtime consumes
+/// only these generic effects; it never contains the legacy name mapping.
+fn legacy_tool_capabilities(name: &str) -> Vec<ToolCapability> {
+    match name {
+        "shell" | "repl" | "task_execute" => vec![ToolCapability::Execute],
+        "write_file" | "edit" | "todo" | "core_memory" | "archival_memory" => {
+            vec![ToolCapability::Write]
+        }
+        "webfetch" | "tavily_search" => vec![ToolCapability::Network],
+        _ => vec![ToolCapability::Read],
     }
 }
 

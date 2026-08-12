@@ -2963,7 +2963,9 @@ pub fn run() {
 
             // Build the RunManager — prompt lifecycle is owned here so CLI and
             // Tauri share the same prompts-table source of truth.
-            let run_manager = RunManager::new(brain).with_session_manager(session_manager.clone());
+            let run_manager = RunManager::new(brain)
+                .with_legacy_tool_defaults()
+                .with_session_manager(session_manager.clone());
 
             // ── MCP: connect to configured servers and register tools ─
             // Tool definitions live in a parking_lot RwLock so the

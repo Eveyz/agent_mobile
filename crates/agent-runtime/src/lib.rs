@@ -6,7 +6,11 @@
 use std::pin::Pin;
 use std::sync::Arc;
 
-use agent_protocol::{ModelRequest, ModelSettings, ModelStreamEvent, RuntimeError};
+use agent_protocol::{
+    ErrorCode, ModelRequest, ModelSettings, ModelStreamEvent, RuntimeError, ToolCall,
+    ToolCatalogContext, ToolDefinition, ToolInvocationContext, ToolOutcome, ToolProgress,
+    ToolSchedulingHint,
+};
 use async_trait::async_trait;
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
@@ -30,4 +34,62 @@ pub struct ModelTransportSelection {
 
 pub trait ModelTransportFactory: Send + Sync {
     fn create(&self, model: &str) -> Result<ModelTransportSelection, RuntimeError>;
+}
+
+#[async_trait]
+pub trait ToolHost: Send + Sync {
+    async fn catalog(
+        &self,
+        context: ToolCatalogContext,
+    ) -> Result<Vec<ToolDefinition>, RuntimeError>;
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        context: ToolInvocationContext,
+    ) -> Result<ToolOutcome, RuntimeError>;
+
+    async fn scheduling_hint(
+        &self,
+        _call: &ToolCall,
+        _context: &ToolInvocationContext,
+    ) -> Result<ToolSchedulingHint, RuntimeError> {
+        Ok(ToolSchedulingHint::default())
+    }
+
+    async fn invoke_with_progress(
+        &self,
+        call: ToolCall,
+        context: ToolInvocationContext,
+        progress: Arc<dyn Fn(ToolProgress) + Send + Sync>,
+    ) -> Result<ToolOutcome, RuntimeError> {
+        let _ = progress;
+        self.invoke(call, context).await
+    }
+}
+
+#[derive(Default)]
+pub struct EmptyToolHost;
+
+#[async_trait]
+impl ToolHost for EmptyToolHost {
+    async fn catalog(
+        &self,
+        _context: ToolCatalogContext,
+    ) -> Result<Vec<ToolDefinition>, RuntimeError> {
+        Ok(Vec::new())
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        _context: ToolInvocationContext,
+    ) -> Result<ToolOutcome, RuntimeError> {
+        Err(RuntimeError {
+            code: ErrorCode::ToolExecution,
+            message: format!("tool '{}' is not available", call.function.name),
+            retryable: false,
+            details: Default::default(),
+        })
+    }
 }

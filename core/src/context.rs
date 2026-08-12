@@ -1862,6 +1862,7 @@ mod tests {
                 description: "Read a file from disk".to_string(),
                 parameters: serde_json::json!({}),
             },
+            capabilities: Vec::new(),
         }];
         let mut danger_map = HashMap::new();
         danger_map.insert(

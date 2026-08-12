@@ -34,7 +34,12 @@ artifact storage, provider configuration, or device-specific tools.
   `agent-provider-openai`.
 - [x] Move API-key environment resolution to the provider adapter; runtime
   requests and settings remain typed values.
-- [ ] Define `ToolHost` and route runtime tool catalog/invocation through it.
+- [x] Define `ToolHost` and route runtime tool catalog/invocation through it.
+- [x] Standardize structured tool outcomes and generic capability metadata.
+- [x] Start runtime runs with an empty tool host; legacy product surfaces opt in
+  to their default tool registry.
+- [x] Remove shell/path/host analysis and execution hooks from runtime tool
+  orchestration.
 
 ## Required checks
 

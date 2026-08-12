@@ -394,7 +394,12 @@ impl Run {
             // Re-render and update the tool catalog in context.
             // Cache the rendered string using the registry fingerprint to avoid
             // rebuilding every turn — only rebuild when tools or permissions change.
-            let fp = self.registry.registry_fingerprint();
+            let fp = self
+                .tool_definitions
+                .iter()
+                .map(|definition| definition.function.name.as_str())
+                .collect::<Vec<_>>()
+                .join("|");
             let perm_mode = format!("{:?}", self.permission_policy.mode());
             let cache_key = format!("{perm_mode}|{fp}");
             let needs_rebuild = self
@@ -402,9 +407,10 @@ impl Run {
                 .as_ref()
                 .map_or(true, |(k, _)| k != &cache_key);
             if needs_rebuild {
-                let tool_defs = self.registry.tool_definitions();
-                let danger_map = super::build_danger_map(&tool_defs, &self.permission_policy);
-                let updated_catalog = Context::build_tool_catalog_string(&tool_defs, &danger_map);
+                let danger_map =
+                    super::build_danger_map(&self.tool_definitions, &self.permission_policy);
+                let updated_catalog =
+                    Context::build_tool_catalog_string(&self.tool_definitions, &danger_map);
                 self.context.set_tool_catalog(&updated_catalog);
                 self.tool_catalog_cache = Some((cache_key, updated_catalog));
             }

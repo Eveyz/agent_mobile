@@ -43,7 +43,9 @@ async fn main() -> Result<()> {
         agent_core::memory::storage::Storage::new(session_db.to_string_lossy().as_ref())
             .context("open session DB")?;
     let session_manager = Arc::new(SessionManager::new(session_storage));
-    let run_manager = RunManager::new(brain).with_session_manager(session_manager.clone());
+    let run_manager = RunManager::new(brain)
+        .with_legacy_tool_defaults()
+        .with_session_manager(session_manager.clone());
 
     let agent_store = Arc::new(AgentStore::open(agents_dir())?);
 

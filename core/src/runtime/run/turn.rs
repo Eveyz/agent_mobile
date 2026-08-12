@@ -411,9 +411,9 @@ impl Run {
         let input_resolver = self.input_resolver.clone();
         let tool_results = {
             let mut orchestrator = ToolOrchestrator {
-                registry: &self.registry,
+                tool_host: self.tool_host.as_ref(),
+                tool_definitions: &self.tool_definitions,
                 permission_policy: &mut self.permission_policy,
-                hook_registry: self.hook_registry.clone(),
                 tool_execution_mode: self.tool_execution_mode,
                 cancel_token: self.steering.turn_token(),
                 lifetime_cancel: Some(self.cancel.clone()),
@@ -463,11 +463,10 @@ impl Run {
         let mut todo_write_forced = false;
 
         let mut required_tool_succeeded = false;
-        for (call, result) in tool_calls.iter().zip(&tool_results) {
-            let is_error = crate::runtime::execution::tool_result_is_error(result);
-            let aborted = result.starts_with("Aborted")
-                || result.starts_with("Interrupted by user steer")
-                || result.contains("aborted (guard cleanup)");
+        for (call, outcome) in tool_calls.iter().zip(&tool_results) {
+            let result = &outcome.content;
+            let is_error = matches!(outcome.kind, agent_protocol::ToolOutcomeKind::Error);
+            let aborted = matches!(outcome.kind, agent_protocol::ToolOutcomeKind::Cancelled);
 
             if aborted {
                 saw_abort = true;
@@ -490,6 +489,9 @@ impl Run {
                 is_error || aborted,
             ) {
                 self.execution.record_artifact(fact);
+            }
+            for artifact in &outcome.artifacts {
+                self.execution.record_artifact(artifact.locator.clone());
             }
 
             if !is_error && !aborted {
@@ -514,7 +516,7 @@ impl Run {
             let spill_path = crate::paths::tool_spill_path(self.session_id.as_deref(), &call.id);
             let stored = crate::hygiene::prepare_tool_result_for_storage(
                 Some(call.function.name.as_str()),
-                result,
+                &outcome.content,
                 &spill_path,
             );
             self.append_conversation(Message::tool(
@@ -625,7 +627,7 @@ impl Run {
             }
 
             let mut base_messages = self.build_messages();
-            let tools = self.registry.tool_definitions();
+            let tools = self.tool_definitions.clone();
 
             // Apply hygiene: truncate oversized tool results, replace long args,
             // cap embedded thinking tags in historical assistant messages.

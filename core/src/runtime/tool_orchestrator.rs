@@ -1,5 +1,4 @@
 #![allow(deprecated)]
-use crate::hooks::{HookRegistry, PreToolResult};
 use crate::permission::{
     ApprovalChoice, ApprovalScope, PermissionDecision, PermissionPolicy, ToolPermissionPattern,
     WhitelistEntry,
@@ -9,20 +8,22 @@ use crate::runtime::input::{
     ClarificationAnswers, InputResolver, format_answers_for_model, parse_ask_user_args,
     validate_answers,
 };
-use crate::runtime::tool_scheduler::{DepGraph, SchedNode, classify_resources};
-use crate::tools::{ToolRegistry, ToolUpdateFn};
+use crate::runtime::tool_scheduler::{DepGraph, SchedNode};
 use crate::types::{AgentEvent, ToolCall, ToolExecutionMode};
+use agent_protocol::{
+    ToolDefinition, ToolInvocationContext, ToolOutcome, ToolOutcomeKind, ToolProgress,
+};
+use agent_runtime::ToolHost;
 use futures::stream::{FuturesUnordered, StreamExt};
-use parking_lot::Mutex;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 pub struct ToolOrchestrator<'a> {
-    pub registry: &'a ToolRegistry,
+    pub tool_host: &'a dyn ToolHost,
+    pub tool_definitions: &'a [ToolDefinition],
     pub permission_policy: &'a mut PermissionPolicy,
-    pub hook_registry: Arc<Mutex<HookRegistry>>,
     pub tool_execution_mode: ToolExecutionMode,
     pub cancel_token: CancellationToken,
     /// Distinguishes whole-Run cancellation from a turn-only steer.
@@ -49,7 +50,7 @@ impl<'a> ToolOrchestrator<'a> {
     }
 
     #[tracing::instrument(skip_all, fields(tool_count = calls.len()))]
-    pub async fn execute_tools<F>(&mut self, calls: &[ToolCall], on_event: &F) -> Vec<String>
+    pub async fn execute_tools<F>(&mut self, calls: &[ToolCall], on_event: &F) -> Vec<ToolOutcome>
     where
         F: Fn(AgentEvent, &str) + Send + Sync,
     {
@@ -58,9 +59,10 @@ impl<'a> ToolOrchestrator<'a> {
         // message so the agent re-issues them after clarification.
         if let Some(ask_idx) = calls.iter().position(|c| c.function.name == "ask_user") {
             let mut results = vec![
-                "Deferred: ask_user must complete before other tools. \
-                 Re-issue this tool on the next turn after clarification."
-                    .to_string();
+                tool_error_outcome(
+                    "Deferred: ask_user must complete before other tools. \
+                 Re-issue this tool on the next turn after clarification.",
+                );
                 calls.len()
             ];
             let ask_call = &calls[ask_idx];
@@ -71,11 +73,9 @@ impl<'a> ToolOrchestrator<'a> {
         }
 
         // Resolve execution mode (per-tool override wins)
-        let mode = self
-            .registry
-            .resolve_execution_mode(calls, self.tool_execution_mode);
+        let mode = self.tool_execution_mode;
 
-        // Always preflight sequentially (permission + hooks).
+        // Always preflight sequentially for permission/approval.
         // This is the critical "before any tool body runs" window — UI should
         // already show tool_started once preflight finishes for that call.
         let preflight_t0 = Instant::now();
@@ -88,36 +88,27 @@ impl<'a> ToolOrchestrator<'a> {
         // `None` = not yet completed. Must not use empty String as the sentinel:
         // successful tools (e.g. `mkdir`) often return "" and would be
         // misclassified as aborted.
-        let mut results: Vec<Option<String>> = vec![None; calls.len()];
+        let mut results: Vec<Option<ToolOutcome>> = vec![None; calls.len()];
         let mut first_tool_started_logged = false;
 
         for (i, call) in calls.iter().enumerate() {
             let tool_preflight_t0 = Instant::now();
             let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or_default();
 
-            // Permission check — layered: Deny → Ask(with approval) → Allow
-            // Extract command/path/host for fine-grained matching; these are
-            // also reused below to scope any approval the user grants, so that
-            // e.g. allowing one `shell` command does not allow every command.
-            // For `repl`, synthesize a fingerprint from language+action+code.
-            let command_owned = invocation_command(&call.function.name, &args);
-            let command = command_owned.as_deref();
-            let paths = invocation_paths(&args);
-            let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-            let raw_host = args
-                .get("url")
-                .or(args.get("host"))
-                .and_then(|v| v.as_str());
-            let host = raw_host.map(normalize_host);
-
+            // Permission checks are deliberately provider/tool agnostic. The
+            // runtime passes the opaque argument document to policy and never
+            // interprets shell commands, filesystem paths, or network hosts.
             let perm_t0 = Instant::now();
-            let decision = self.permission_policy.check_scoped(
+            let capabilities = self
+                .tool_definitions
+                .iter()
+                .find(|definition| definition.function.name == call.function.name)
+                .map(|definition| definition.capabilities.as_slice())
+                .unwrap_or_default();
+            let decision = self.permission_policy.check_tool(
                 &call.function.name,
                 &call.function.arguments,
-                command,
-                &path_refs,
-                host.as_deref(),
-                self.working_dir.as_deref(),
+                capabilities,
             );
             let perm_check_ms = perm_t0.elapsed().as_millis() as u64;
 
@@ -133,7 +124,7 @@ impl<'a> ToolOrchestrator<'a> {
 
             match decision {
                 PermissionDecision::Deny(reason) => {
-                    results[i] = Some(format!("Permission denied: {}", reason));
+                    results[i] = Some(tool_error_outcome(format!("Permission denied: {reason}")));
                     continue;
                 }
                 PermissionDecision::Ask(_reason, prompt) => {
@@ -199,21 +190,16 @@ impl<'a> ToolOrchestrator<'a> {
                             );
                             match &choice {
                                 ApprovalChoice::Deny | ApprovalChoice::DenyPersistent => {
-                                    results[i] = Some(format!(
+                                    results[i] = Some(tool_error_outcome(format!(
                                         "Permission denied by user: tool '{}' was not approved",
                                         call.function.name
-                                    ));
+                                    )));
 
                                     // Add to blacklist if persistent deny
                                     if matches!(choice, ApprovalChoice::DenyPersistent) {
                                         self.permission_policy.add_rule(
                                             crate::permission::ConfigRule {
-                                                pattern: scoped_pattern(
-                                                    &call.function.name,
-                                                    command,
-                                                    paths.first().map(String::as_str),
-                                                    host.as_deref(),
-                                                ),
+                                                pattern: scoped_pattern(&call.function.name),
                                                 level: crate::permission::ApprovalLevel::Deny,
                                             },
                                         );
@@ -227,12 +213,7 @@ impl<'a> ToolOrchestrator<'a> {
                                     // Add to session whitelist
                                     self.permission_policy.whitelist_mut().add(
                                         WhitelistEntry::new(
-                                            scoped_pattern(
-                                                &call.function.name,
-                                                command,
-                                                paths.first().map(String::as_str),
-                                                host.as_deref(),
-                                            ),
+                                            scoped_pattern(&call.function.name),
                                             ApprovalScope::Session,
                                         ),
                                     );
@@ -248,12 +229,7 @@ impl<'a> ToolOrchestrator<'a> {
                                     };
                                     self.permission_policy.whitelist_mut().add(
                                         WhitelistEntry::new(
-                                            scoped_pattern(
-                                                &call.function.name,
-                                                command,
-                                                paths.first().map(String::as_str),
-                                                host.as_deref(),
-                                            ),
+                                            scoped_pattern(&call.function.name),
                                             ApprovalScope::Duration(dur_str),
                                         ),
                                     );
@@ -261,12 +237,7 @@ impl<'a> ToolOrchestrator<'a> {
                                 ApprovalChoice::AllowPersistent => {
                                     self.permission_policy.whitelist_mut().add(
                                         WhitelistEntry::new(
-                                            scoped_pattern(
-                                                &call.function.name,
-                                                command,
-                                                paths.first().map(String::as_str),
-                                                host.as_deref(),
-                                            ),
+                                            scoped_pattern(&call.function.name),
                                             ApprovalScope::Persistent,
                                         ),
                                     );
@@ -297,12 +268,13 @@ impl<'a> ToolOrchestrator<'a> {
                                 ));
                             }
                             if self.cancel_token.is_cancelled() {
-                                results[i] = Some(self.cancellation_message().to_string());
+                                results[i] =
+                                    Some(tool_cancelled_outcome(self.cancellation_message()));
                             } else {
-                                results[i] = Some(format!(
+                                results[i] = Some(tool_error_outcome(format!(
                                     "Approval cancelled for tool '{}'",
                                     call.function.name
-                                ));
+                                )));
                             }
                             continue;
                         }
@@ -313,65 +285,42 @@ impl<'a> ToolOrchestrator<'a> {
                 }
             }
 
-            // Pre-tool hook
-            let hook_t0 = Instant::now();
-            let hook_result = self
-                .hook_registry
-                .lock()
-                .fire_pre_tool_use(&call.function.name, &args);
-            let hook_ms = hook_t0.elapsed().as_millis() as u64;
-            tracing::debug!(
-                tool = %call.function.name,
-                call_id = %call.id,
-                hook_ms,
-                "LATENCY: pre_tool hook"
-            );
-
-            match hook_result {
-                PreToolResult::Veto(reason) => {
-                    results[i] = Some(format!("Hook vetoed: {}", reason));
-                    continue;
-                }
-                PreToolResult::Proceed(modified_args) => {
-                    let preflight_tool_ms = tool_preflight_t0.elapsed().as_millis() as u64;
-                    // First tool_started in the batch is the UI inflection point —
-                    // keep at info so prod can see "preflight → visible tool".
-                    if !first_tool_started_logged {
-                        first_tool_started_logged = true;
-                        tracing::info!(
-                            tool = %call.function.name,
-                            call_id = %call.id,
-                            batch_index = i,
-                            perm_ms = perm_check_ms,
-                            hook_ms,
-                            preflight_tool_ms,
-                            since_preflight_ms = preflight_t0.elapsed().as_millis() as u64,
-                            args_chars = call.function.arguments.len(),
-                            "LATENCY: first tool_started emit"
-                        );
-                    } else {
-                        tracing::debug!(
-                            tool = %call.function.name,
-                            call_id = %call.id,
-                            batch_index = i,
-                            perm_ms = perm_check_ms,
-                            hook_ms,
-                            preflight_tool_ms,
-                            args_chars = call.function.arguments.len(),
-                            "LATENCY: tool_started emit"
-                        );
-                    }
-                    on_event(
-                        AgentEvent::ToolExecutionStart {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.function.name.clone(),
-                            args: modified_args.clone(),
-                        },
-                        &call.id,
-                    );
-                    allowed.push((i, call.clone(), modified_args));
-                }
+            let modified_args = args;
+            let preflight_tool_ms = tool_preflight_t0.elapsed().as_millis() as u64;
+            // First tool_started in the batch is the UI inflection point —
+            // keep at info so prod can see "preflight → visible tool".
+            if !first_tool_started_logged {
+                first_tool_started_logged = true;
+                tracing::info!(
+                    tool = %call.function.name,
+                    call_id = %call.id,
+                    batch_index = i,
+                    perm_ms = perm_check_ms,
+                    preflight_tool_ms,
+                    since_preflight_ms = preflight_t0.elapsed().as_millis() as u64,
+                    args_chars = call.function.arguments.len(),
+                    "LATENCY: first tool_started emit"
+                );
+            } else {
+                tracing::debug!(
+                    tool = %call.function.name,
+                    call_id = %call.id,
+                    batch_index = i,
+                    perm_ms = perm_check_ms,
+                    preflight_tool_ms,
+                    args_chars = call.function.arguments.len(),
+                    "LATENCY: tool_started emit"
+                );
             }
+            on_event(
+                AgentEvent::ToolExecutionStart {
+                    tool_call_id: call.id.clone(),
+                    tool_name: call.function.name.clone(),
+                    args: modified_args.clone(),
+                },
+                &call.id,
+            );
+            allowed.push((i, call.clone(), modified_args));
         }
 
         tracing::info!(
@@ -392,20 +341,23 @@ impl<'a> ToolOrchestrator<'a> {
         // topologically: calls with no outstanding predecessors run
         // concurrently on a FuturesUnordered, and each completion releases its
         // dependents. Sequential mode collapses to a linear chain.
-        let nodes: Vec<SchedNode> = allowed
-            .iter()
-            .map(|(idx, call, args)| {
-                let (mutations, reads) = classify_resources(&call.function.name, args);
-                SchedNode {
-                    idx: *idx,
-                    tool_name: call.function.name.clone(),
-                    tool_call_id: call.id.clone(),
-                    args: args.clone(),
-                    mutations,
-                    reads,
-                }
-            })
-            .collect();
+        let mut nodes = Vec::with_capacity(allowed.len());
+        for (idx, call, args) in &allowed {
+            let context = self.invocation_context(&call.id);
+            let hint = self
+                .tool_host
+                .scheduling_hint(call, &context)
+                .await
+                .unwrap_or_default();
+            nodes.push(SchedNode {
+                idx: *idx,
+                tool_name: call.function.name.clone(),
+                tool_call_id: call.id.clone(),
+                args: args.clone(),
+                writes: hint.writes,
+                reads: hint.reads,
+            });
+        }
         let graph = DepGraph::build(&nodes, mode);
 
         let ready_count = graph.indegree.iter().filter(|&&d| d == 0).count();
@@ -425,7 +377,7 @@ impl<'a> ToolOrchestrator<'a> {
         // Seed: launch every node with indegree 0.
         for (node_idx, node) in nodes.iter().enumerate() {
             if self.cancel_token.is_cancelled() {
-                results[node.idx] = Some(self.cancellation_message().to_string());
+                results[node.idx] = Some(tool_cancelled_outcome(self.cancellation_message()));
                 indegree[node_idx] = usize::MAX; // mark so we never launch
             } else if indegree[node_idx] == 0 {
                 in_flight.push(self.run_node(node_idx, node, on_event));
@@ -461,22 +413,7 @@ impl<'a> ToolOrchestrator<'a> {
         // Use `is_none()` — empty `Some("")` is a valid successful result.
         for node in nodes.iter() {
             if results[node.idx].is_none() {
-                results[node.idx] = Some(self.cancellation_message().to_string());
-            }
-        }
-
-        // Post-tool hooks
-        for (i, call, args) in &allowed {
-            let output = results[*i].clone().unwrap_or_default();
-            let is_error = crate::runtime::execution::tool_result_is_error(&output);
-
-            if !is_error {
-                let final_output = self.hook_registry.lock().fire_post_tool_use(
-                    &call.function.name,
-                    args,
-                    &output,
-                );
-                results[*i] = Some(final_output);
+                results[node.idx] = Some(tool_cancelled_outcome(self.cancellation_message()));
             }
         }
 
@@ -484,19 +421,20 @@ impl<'a> ToolOrchestrator<'a> {
     }
 
     /// Block on `ask_user`: emit InputRequested, await InputResolver.
-    async fn execute_ask_user<F>(&self, call: &ToolCall, args: Value, on_event: &F) -> String
+    async fn execute_ask_user<F>(&self, call: &ToolCall, args: Value, on_event: &F) -> ToolOutcome
     where
         F: Fn(AgentEvent, &str) + Send + Sync,
     {
         let request = match parse_ask_user_args(&args) {
             Ok(r) => r,
-            Err(e) => return format!("Error: {e}"),
+            Err(e) => return tool_error_outcome(format!("Error: {e}")),
         };
 
         let Some(ref resolver) = self.input_resolver else {
-            return "Error: ask_user requires a live input channel (not available in this context). \
-                    Ask clarifying questions in your next assistant message instead."
-                .to_string();
+            return tool_error_outcome(
+                "Error: ask_user requires a live input channel (not available in this context). \
+                 Ask clarifying questions in your next assistant message instead.",
+            );
         };
 
         on_event(
@@ -545,15 +483,16 @@ impl<'a> ToolOrchestrator<'a> {
 
         match outcome {
             Ok(answers) => match validate_answers(&request, &answers) {
-                Ok(cleaned) => format_answers_for_model(&request, &cleaned),
-                Err(e) => format!("Error: invalid clarification answers: {e}"),
+                Ok(cleaned) => tool_success_outcome(format_answers_for_model(&request, &cleaned)),
+                Err(e) => tool_error_outcome(format!("Error: invalid clarification answers: {e}")),
             },
             Err(_) => {
                 if self.cancel_token.is_cancelled() {
-                    self.cancellation_message().to_string()
+                    tool_cancelled_outcome(self.cancellation_message())
                 } else {
-                    "Error: clarification cancelled — no answers received from the user."
-                        .to_string()
+                    tool_error_outcome(
+                        "Error: clarification cancelled — no answers received from the user.",
+                    )
                 }
             }
         }
@@ -562,14 +501,19 @@ impl<'a> ToolOrchestrator<'a> {
     /// Run one scheduled node to completion, respecting cancellation. Returns
     /// `(node_idx, output)` so the scheduler can fan completions back to the
     /// right slot without a separate index map.
-    async fn run_node<F>(&self, node_idx: usize, node: &SchedNode, on_event: &F) -> (usize, String)
+    async fn run_node<F>(
+        &self,
+        node_idx: usize,
+        node: &SchedNode,
+        on_event: &F,
+    ) -> (usize, ToolOutcome)
     where
         F: Fn(AgentEvent, &str) + Send + Sync,
     {
         let cancel = self.cancel_token.clone();
         let out = tokio::select! {
             biased;
-            _ = self.cancel_token.cancelled() => self.cancellation_message().to_string(),
+            _ = self.cancel_token.cancelled() => tool_cancelled_outcome(self.cancellation_message()),
             res = self.execute_single_tool(
                 &node.tool_name,
                 &node.tool_call_id,
@@ -589,7 +533,7 @@ impl<'a> ToolOrchestrator<'a> {
         args: serde_json::Value,
         cancel_token: CancellationToken,
         on_event: &F,
-    ) -> String
+    ) -> ToolOutcome
     where
         F: Fn(AgentEvent, &str) + Send + Sync,
     {
@@ -600,102 +544,56 @@ impl<'a> ToolOrchestrator<'a> {
             "LATENCY: tool body begin"
         );
 
-        let tool = match self.registry.get(tool_name) {
-            Some(t) => t,
-            None => {
-                return format!(
-                    "Tool '{}' not found. Available: {}",
-                    tool_name,
-                    self.registry.list_names().join(", ")
-                );
-            }
-        };
-
-        let mut modified_args = args;
-        if let Some(ref sid) = self.session_id {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert(
-                    "_session_id".to_string(),
-                    serde_json::Value::String(sid.clone()),
-                );
-            }
-        }
-        if let Some(ref pid) = self.prompt_id {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert(
-                    "_prompt_id".to_string(),
-                    serde_json::Value::String(pid.clone()),
-                );
-            }
-        }
-        if let Some(ref run_id) = self.run_id {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert("_parent_run_id".to_string(), Value::String(run_id.clone()));
-            }
-        }
-        if let Some(ref wd) = self.working_dir {
-            if let Some(obj) = modified_args.as_object_mut() {
-                obj.insert(
-                    "_working_dir".to_string(),
-                    serde_json::Value::String(wd.clone()),
-                );
-            }
-        }
-        if let Some(obj) = modified_args.as_object_mut() {
-            obj.insert(
-                "_parent_call_id".to_string(),
-                serde_json::Value::String(tool_call_id.to_string()),
-            );
-            if tool_name == "task_execute" {
-                obj.insert(
-                    "_parent_tools".to_string(),
-                    serde_json::json!(self.registry.list_names()),
-                );
-            }
-        }
-
         // Create event channel for tools that emit structured events (e.g. subagent) and streaming updates.
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();
-
-        let event_tx_clone = event_tx.clone();
-        let tool_call_id_clone = tool_call_id.to_string();
-        let tool_name_clone = tool_name.to_string();
-        let cancel_clone = cancel_token.clone();
-
-        let on_update: ToolUpdateFn = Arc::new(move |partial: &str| {
-            if !cancel_clone.is_cancelled() {
-                let _ = event_tx_clone.send(AgentEvent::ToolExecutionUpdate {
-                    tool_call_id: tool_call_id_clone.clone(),
-                    tool_name: tool_name_clone.clone(),
-                    partial_result: partial.to_string(),
-                });
+        let (progress_tx, mut progress_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress_cancel = cancel_token.clone();
+        let progress: Arc<dyn Fn(ToolProgress) + Send + Sync> = Arc::new(move |progress| {
+            if !progress_cancel.is_cancelled() {
+                let _ = progress_tx.send(progress);
             }
         });
-
-        // Forward tool-internal events to the main event stream in real
-        // time so the TUI can render them as they happen.
-        let tool_fut = tool.execute_with_stream(modified_args, Some(on_update), Some(event_tx));
+        let call = ToolCall {
+            id: tool_call_id.to_string(),
+            call_type: "function".into(),
+            function: crate::types::FunctionCall {
+                name: tool_name.to_string(),
+                arguments: args.to_string(),
+            },
+        };
+        let context = self.invocation_context(tool_call_id);
+        let tool_fut = self.tool_host.invoke_with_progress(call, context, progress);
+        let progress_call_id = tool_call_id.to_string();
+        let progress_tool_name = tool_name.to_string();
         let drain_fut = async {
-            while let Some(event) = event_rx.recv().await {
-                on_event(event, tool_call_id);
+            while let Some(progress) = progress_rx.recv().await {
+                if let Some(content) = progress.content {
+                    on_event(
+                        AgentEvent::ToolExecutionUpdate {
+                            tool_call_id: progress_call_id.clone(),
+                            tool_name: progress_tool_name.clone(),
+                            partial_result: content,
+                        },
+                        &progress_call_id,
+                    );
+                }
             }
         };
 
         let result = tokio::select! {
             res = async { tokio::join!(tool_fut, drain_fut) } => res.0,
             _ = cancel_token.cancelled() => {
-                Err(anyhow::anyhow!("Tool execution was cancelled by the user."))
+                Err(agent_protocol::RuntimeError {
+                    code: agent_protocol::ErrorCode::Cancelled,
+                    message: "tool execution was cancelled by the user".into(),
+                    retryable: false,
+                    details: Default::default(),
+                })
             }
         };
 
-        // Drain any remaining events.
-        while let Ok(event) = event_rx.try_recv() {
-            on_event(event, tool_call_id);
-        }
-
         let body_ms = body_t0.elapsed().as_millis() as u64;
         match result {
-            Ok(output) => {
+            Ok(outcome) => {
                 tracing::debug!(
                     tool = %tool_name,
                     call_id = %tool_call_id,
@@ -703,7 +601,7 @@ impl<'a> ToolOrchestrator<'a> {
                     ok = true,
                     "LATENCY: tool body done"
                 );
-                output
+                outcome
             }
             Err(e) => {
                 tracing::debug!(
@@ -713,112 +611,66 @@ impl<'a> ToolOrchestrator<'a> {
                     ok = false,
                     "LATENCY: tool body done"
                 );
-                format!("Error executing tool '{}': {}", tool_name, e)
+                tool_error_outcome(format!("Error executing tool '{tool_name}': {e}"))
             }
+        }
+    }
+
+    fn invocation_context(&self, tool_call_id: &str) -> ToolInvocationContext {
+        let mut metadata = std::collections::BTreeMap::new();
+        metadata.insert("_parent_call_id".into(), Value::String(tool_call_id.into()));
+        if let Some(prompt_id) = &self.prompt_id {
+            metadata.insert("_prompt_id".into(), Value::String(prompt_id.clone()));
+        }
+        if let Some(working_dir) = &self.working_dir {
+            metadata.insert("_working_dir".into(), Value::String(working_dir.clone()));
+        }
+        ToolInvocationContext {
+            run_id: self.run_id.clone(),
+            session_id: self.session_id.clone(),
+            metadata,
         }
     }
 }
 
 /// Convert optional result slots to concrete strings. Remaining `None` slots
 /// (should not happen after the unfinished-abort pass) become a generic abort.
-fn finalize_tool_results(results: Vec<Option<String>>) -> Vec<String> {
+fn finalize_tool_results(results: Vec<Option<ToolOutcome>>) -> Vec<ToolOutcome> {
     results
         .into_iter()
-        .map(|r| r.unwrap_or_else(|| "Aborted".to_string()))
+        .map(|result| result.unwrap_or_else(|| tool_cancelled_outcome("Aborted")))
         .collect()
 }
 
-/// Build a `ToolPermissionPattern` for an approval that is scoped to the exact
-/// invocation the user approved — the `command` (shell), `path` (file tools),
-/// and `host` (network) — rather than the bare tool name.
-///
-/// Without this, approving a single `shell` call would whitelist every `shell`
-/// command for the rest of the session (including `rm -rf ~`).
-fn scoped_pattern(
-    tool_name: &str,
-    command: Option<&str>,
-    path: Option<&str>,
-    host: Option<&str>,
-) -> ToolPermissionPattern {
-    let mut pattern = ToolPermissionPattern::simple(tool_name);
-    if let Some(cmd) = command {
-        pattern = pattern.with_commands(vec![cmd.to_string()]);
+fn tool_success_outcome(content: impl Into<String>) -> ToolOutcome {
+    ToolOutcome {
+        kind: ToolOutcomeKind::Success,
+        content: content.into(),
+        artifacts: Vec::new(),
+        metadata: Default::default(),
     }
-    if let Some(p) = path {
-        pattern = pattern.with_paths(vec![p.to_string()]);
-    }
-    if let Some(h) = host {
-        pattern = pattern.with_hosts(vec![h.to_string()]);
-    }
-    pattern
 }
 
-/// Extract a command-like fingerprint used for permission scoping.
-/// Shell uses `command`; repl synthesizes `language:action:code`.
-fn invocation_command(tool_name: &str, args: &Value) -> Option<String> {
-    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
-        return Some(cmd.to_string());
+fn tool_error_outcome(content: impl Into<String>) -> ToolOutcome {
+    ToolOutcome {
+        kind: ToolOutcomeKind::Error,
+        content: content.into(),
+        artifacts: Vec::new(),
+        metadata: Default::default(),
     }
-    if tool_name == "repl" {
-        return crate::tools::repl::repl_permission_fingerprint(args);
-    }
-    None
 }
 
-/// Extract every filesystem target exposed by the built-in tool schemas. A
-/// permission decision is only as strong as its argument extraction: checking
-/// just the first source path lets copy/move-style tools smuggle a second path.
-fn invocation_paths(args: &Value) -> Vec<String> {
-    const PATH_KEYS: &[&str] = &[
-        "path",
-        "file_path",
-        "file",
-        "working_dir",
-        "cwd",
-        "source",
-        "destination",
-        "src",
-        "dst",
-    ];
-    let mut paths = Vec::new();
-    fn visit(value: &Value, path_keys: &[&str], paths: &mut Vec<String>) {
-        match value {
-            Value::Object(object) => {
-                for (key, value) in object {
-                    if path_keys.contains(&key.as_str()) {
-                        match value {
-                            Value::String(path) => paths.push(path.clone()),
-                            Value::Array(values) => paths.extend(
-                                values
-                                    .iter()
-                                    .filter_map(Value::as_str)
-                                    .map(ToOwned::to_owned),
-                            ),
-                            _ => {}
-                        }
-                    }
-                    visit(value, path_keys, paths);
-                }
-            }
-            Value::Array(values) => {
-                for value in values {
-                    visit(value, path_keys, paths);
-                }
-            }
-            _ => {}
-        }
+fn tool_cancelled_outcome(content: impl Into<String>) -> ToolOutcome {
+    ToolOutcome {
+        kind: ToolOutcomeKind::Cancelled,
+        content: content.into(),
+        artifacts: Vec::new(),
+        metadata: Default::default(),
     }
-    visit(args, PATH_KEYS, &mut paths);
-    paths.sort();
-    paths.dedup();
-    paths
 }
 
-fn normalize_host(value: &str) -> String {
-    url::Url::parse(value)
-        .ok()
-        .and_then(|url| url.host_str().map(ToOwned::to_owned))
-        .unwrap_or_else(|| value.trim().to_ascii_lowercase())
+fn scoped_pattern(tool_name: &str) -> ToolPermissionPattern {
+    ToolPermissionPattern::simple(tool_name)
 }
 
 fn scoped_approval_key(run_id: Option<&str>, prompt_id: &str) -> String {
@@ -831,25 +683,6 @@ fn scoped_approval_key(run_id: Option<&str>, prompt_id: &str) -> String {
 #[cfg(test)]
 mod scope_tests {
     use super::*;
-
-    #[test]
-    fn extracts_all_nested_invocation_paths() {
-        let args = serde_json::json!({
-            "source": "a.txt",
-            "operations": [{ "destination": "b.txt" }, { "paths": ["ignored"] }],
-            "nested": { "file_path": ["c.txt", "d.txt"] }
-        });
-        assert_eq!(
-            invocation_paths(&args),
-            vec!["a.txt", "b.txt", "c.txt", "d.txt"]
-        );
-    }
-
-    #[test]
-    fn normalizes_urls_to_hosts() {
-        assert_eq!(normalize_host("https://EXAMPLE.com/a?q=1"), "example.com");
-        assert_eq!(normalize_host("LOCALHOST"), "localhost");
-    }
 
     #[test]
     fn scopes_subagent_approval_waiters_to_the_parent_run() {
@@ -867,12 +700,15 @@ mod scope_tests {
 #[cfg(test)]
 mod empty_success_tests {
     use super::*;
-    use crate::hooks::HookRegistry;
     use crate::permission::{PermissionMode, PermissionPolicy};
-    use crate::tools::Tool;
+    use crate::tools::{Tool, ToolRegistry};
     use crate::types::{FunctionCall, ToolCall, ToolExecutionMode};
     use async_trait::async_trait;
     use serde_json::{Value, json};
+
+    fn legacy_host(registry: &ToolRegistry) -> crate::tool_host::BorrowedLegacyToolHost<'_> {
+        crate::tool_host::BorrowedLegacyToolHost::new(registry)
+    }
 
     /// Tool that succeeds with an empty string — same shape as `mkdir` / `true`.
     struct SilentOkTool;
@@ -923,10 +759,12 @@ mod empty_success_tests {
         registry.register(Box::new(SilentOkTool));
 
         let mut policy = PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Yolo);
+        let host = legacy_host(&registry);
+        let definitions = registry.tool_definitions();
         let mut orchestrator = ToolOrchestrator {
-            registry: &registry,
+            tool_host: &host,
+            tool_definitions: &definitions,
             permission_policy: &mut policy,
-            hook_registry: Arc::new(Mutex::new(HookRegistry::new())),
             tool_execution_mode: ToolExecutionMode::Parallel,
             cancel_token: CancellationToken::new(),
             lifetime_cancel: None,
@@ -950,11 +788,11 @@ mod empty_success_tests {
         let results = orchestrator.execute_tools(&calls, &|_, _| {}).await;
         assert_eq!(results.len(), 1);
         assert_eq!(
-            results[0], "",
+            results[0].content, "",
             "empty success must stay empty, not become Aborted"
         );
         assert!(
-            !crate::runtime::execution::tool_result_is_error(&results[0]),
+            matches!(results[0].kind, ToolOutcomeKind::Success),
             "empty success must not be treated as an error"
         );
     }
@@ -968,10 +806,12 @@ mod empty_success_tests {
         cancel.cancel();
 
         let mut policy = PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Yolo);
+        let host = legacy_host(&registry);
+        let definitions = registry.tool_definitions();
         let mut orchestrator = ToolOrchestrator {
-            registry: &registry,
+            tool_host: &host,
+            tool_definitions: &definitions,
             permission_policy: &mut policy,
-            hook_registry: Arc::new(Mutex::new(HookRegistry::new())),
             tool_execution_mode: ToolExecutionMode::Parallel,
             cancel_token: cancel,
             lifetime_cancel: None,
@@ -993,7 +833,8 @@ mod empty_success_tests {
         }];
 
         let results = orchestrator.execute_tools(&calls, &|_, _| {}).await;
-        assert_eq!(results, vec!["Aborted".to_string()]);
+        assert_eq!(results[0].content, "Aborted");
+        assert_eq!(results[0].kind, ToolOutcomeKind::Cancelled);
     }
 
     #[tokio::test]
@@ -1009,10 +850,12 @@ mod empty_success_tests {
         });
 
         let mut policy = PermissionPolicy::with_builtin_defaults().with_mode(PermissionMode::Yolo);
+        let host = legacy_host(&registry);
+        let definitions = registry.tool_definitions();
         let mut orchestrator = ToolOrchestrator {
-            registry: &registry,
+            tool_host: &host,
+            tool_definitions: &definitions,
             permission_policy: &mut policy,
-            hook_registry: Arc::new(Mutex::new(HookRegistry::new())),
             tool_execution_mode: ToolExecutionMode::Parallel,
             cancel_token: cancel,
             lifetime_cancel: None,
@@ -1034,6 +877,7 @@ mod empty_success_tests {
 
         let results = orchestrator.execute_tools(&calls, &|_, _| {}).await;
 
-        assert_eq!(results, vec!["Aborted".to_string()]);
+        assert_eq!(results[0].content, "Aborted");
+        assert_eq!(results[0].kind, ToolOutcomeKind::Cancelled);
     }
 }

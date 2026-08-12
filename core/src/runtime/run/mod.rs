@@ -67,6 +67,7 @@ use crate::skills::SkillManager;
 use crate::tools::ToolRegistry;
 use crate::types::{Message, Role, ToolExecutionMode};
 use agent_protocol::ModelSettings;
+use agent_runtime::ToolHost;
 
 /// Threshold for detecting cache expiry due to idle time.
 /// DeepSeek's prefix cache has an undocumented ~5–10 minute idle timeout.
@@ -140,7 +141,8 @@ pub struct Run {
     model_transport: Arc<dyn ModelTransport>,
     model_transport_factory: Arc<dyn ModelTransportFactory>,
     model_settings: ModelSettings,
-    registry: ToolRegistry,
+    tool_host: Arc<dyn ToolHost>,
+    tool_definitions: Vec<crate::types::ToolDefinition>,
     /// A run-scoped tool that must complete before a text-only Final is valid.
     /// Structured custom-agent mentions use this to make dispatch a runtime
     /// invariant instead of a model suggestion.
@@ -215,9 +217,6 @@ pub struct Run {
     /// Stores (fingerprint, rendered_catalog_string).
     tool_catalog_cache: Option<(String, String)>,
 
-    /// Names of script tools currently registered (for diff on deactivation).
-    registered_script_tools: Vec<String>,
-
     /// Path to the per-session context snapshot file for mid-turn persistence.
     /// Written after each assistant message to prevent data loss on disconnect.
     session_snapshot_path: Option<std::path::PathBuf>,
@@ -262,7 +261,7 @@ pub struct Run {
 
 impl Run {
     /// Construct a new Run (called by RunManager, not by users directly).
-    pub(crate) fn new(
+    pub(crate) async fn new(
         id: RunId,
         session_id: Option<String>,
         prompt_id: Option<String>,
@@ -270,6 +269,7 @@ impl Run {
         model_transport: Arc<dyn ModelTransport>,
         model_transport_factory: Arc<dyn ModelTransportFactory>,
         model_settings: ModelSettings,
+        injected_tool_host: Option<Arc<dyn ToolHost>>,
         cmd_rx: mpsc::Receiver<RunCommand>,
         event_tx: mpsc::UnboundedSender<Envelope>,
         seq: Arc<AtomicU64>,
@@ -306,63 +306,73 @@ impl Run {
         let skill_manager =
             brain.skill_manager_for_workspace(working_dir.as_deref().map(std::path::Path::new))?;
 
-        let mut registry =
-            brain.build_tool_registry_for(mode, session_id.as_deref(), prompt_id.as_deref());
-        if let Some(ref manager) = skill_manager {
-            registry.remove_all(&[
-                "skill_search",
-                "skill_list_resources",
-                "skill_read_resource",
-                "skill_list",
-                "skill_load",
-                "skill_deactivate",
-                "skill_reload",
-            ]);
-            crate::tools::skill::register_skill_tools(&mut registry, manager.clone());
-        }
-        // Replace the default ShellTool / ReplTool with supervised versions
-        // (only present in Build mode — in other modes they were already removed)
-        if mode == AgentMode::Build {
-            registry.register(Box::new(crate::tools::shell::ShellTool::with_supervisor(
-                supervisor.clone(),
-                working_dir_for_tool.clone(),
-            )));
-            registry.register(Box::new(crate::tools::repl::ReplTool::with_supervisor(
-                supervisor.clone(),
-                working_dir_for_tool,
-            )));
-        }
+        let mut required_tool: Option<String> = None;
+        let tool_host: Arc<dyn ToolHost> = if let Some(tool_host) = injected_tool_host {
+            tool_host
+        } else {
+            let mut registry =
+                brain.build_tool_registry_for(mode, session_id.as_deref(), prompt_id.as_deref());
+            if let Some(ref manager) = skill_manager {
+                registry.remove_all(&[
+                    "skill_search",
+                    "skill_list_resources",
+                    "skill_read_resource",
+                    "skill_list",
+                    "skill_load",
+                    "skill_deactivate",
+                    "skill_reload",
+                ]);
+                crate::tools::skill::register_skill_tools(&mut registry, manager.clone());
+            }
+            // Replace the default ShellTool / ReplTool with supervised versions
+            // (only present in Build mode — in other modes they were already removed)
+            if mode == AgentMode::Build {
+                registry.register(Box::new(crate::tools::shell::ShellTool::with_supervisor(
+                    supervisor.clone(),
+                    working_dir_for_tool.clone(),
+                )));
+                registry.register(Box::new(crate::tools::repl::ReplTool::with_supervisor(
+                    supervisor.clone(),
+                    working_dir_for_tool,
+                )));
+            }
 
-        // Replace subagent tools with supervised + cancel-aware versions.
-        if registry.has("subagent") {
-            let available_tools: Vec<String> = registry
-                .list_names()
-                .into_iter()
-                .map(|s| s.to_string())
-                .collect();
-            registry.remove_all(&["subagent", "subagents"]);
-            crate::tools::subagent::register_subagent_tools(
-                &mut registry,
-                brain.current_model_config()?,
-                available_tools,
-                session_manager.clone(),
-                brain.permission_config().clone(),
-                Some(supervisor.clone()),
-                Some(cancel_token.clone()),
-                0,
-                skill_manager.clone(),
-                Some(approval_resolver.clone()),
-                Some(brain.todo_lists.clone()),
-            );
-        }
-        let required_tool = scoped_tool_factory
-            .and_then(|factory| factory(&mut registry, cancel_token.clone(), id.clone()));
-        if let Some(ref name) = required_tool {
-            anyhow::ensure!(
-                registry.has(name),
-                "required run-scoped tool '{name}' was not registered"
-            );
-        }
+            // Replace subagent tools with supervised + cancel-aware versions.
+            if registry.has("subagent") {
+                let available_tools: Vec<String> = registry
+                    .list_names()
+                    .into_iter()
+                    .map(|s| s.to_string())
+                    .collect();
+                registry.remove_all(&["subagent", "subagents"]);
+                crate::tools::subagent::register_subagent_tools(
+                    &mut registry,
+                    brain.current_model_config()?,
+                    available_tools,
+                    session_manager.clone(),
+                    brain.permission_config().clone(),
+                    Some(supervisor.clone()),
+                    Some(cancel_token.clone()),
+                    0,
+                    skill_manager.clone(),
+                    Some(approval_resolver.clone()),
+                    Some(brain.todo_lists.clone()),
+                );
+            }
+            required_tool = scoped_tool_factory
+                .and_then(|factory| factory(&mut registry, cancel_token.clone(), id.clone()));
+            if let Some(ref name) = required_tool {
+                anyhow::ensure!(
+                    registry.has(name),
+                    "required run-scoped tool '{name}' was not registered"
+                );
+            }
+            Arc::new(crate::tool_host::LegacyToolHost::new(registry))
+        };
+        let tool_definitions = tool_host
+            .catalog(agent_protocol::ToolCatalogContext::default())
+            .await
+            .map_err(|error| anyhow::anyhow!(error))?;
 
         let mut context = Context::new(&identity, max_context_tokens);
 
@@ -381,9 +391,8 @@ impl Run {
         context.set_environment(&env_str);
 
         // Segment 4: TOOL CATALOG
-        let tool_defs = registry.tool_definitions();
-        let danger_map = build_danger_map(&tool_defs, &permission_policy);
-        let tool_catalog = Context::build_tool_catalog_string(&tool_defs, &danger_map);
+        let danger_map = build_danger_map(&tool_definitions, &permission_policy);
+        let tool_catalog = Context::build_tool_catalog_string(&tool_definitions, &danger_map);
         context.set_tool_catalog(&tool_catalog);
 
         // Segment 5: ACTIVE MEMORY
@@ -432,7 +441,8 @@ impl Run {
             model_transport,
             model_transport_factory,
             model_settings,
-            registry,
+            tool_host,
+            tool_definitions,
             required_tool,
             permission_policy,
             hook_registry: hooks,
@@ -458,7 +468,6 @@ impl Run {
             cache_metrics: CacheMetrics::default(),
             last_turn_end_time: None,
             tool_catalog_cache: None,
-            registered_script_tools: Vec::new(),
             session_snapshot_path,
             session_manager,
             session_snapshot_gen: Arc::new(AtomicU64::new(0)),
@@ -685,11 +694,24 @@ pub(crate) fn default_runs_dir() -> String {
 
 fn build_danger_map(
     tools: &[crate::types::ToolDefinition],
-    policy: &PermissionPolicy,
+    _policy: &PermissionPolicy,
 ) -> HashMap<String, crate::permission::DangerLevel> {
     let mut map = HashMap::new();
     for tool in tools {
-        let danger = policy.danger_level_for(&tool.function.name, "{}", None);
+        let danger = tool
+            .capabilities
+            .iter()
+            .map(|capability| match capability {
+                crate::types::ToolCapability::Read => crate::permission::DangerLevel::ReadOnly,
+                crate::types::ToolCapability::Write => crate::permission::DangerLevel::ReadWrite,
+                crate::types::ToolCapability::Network => crate::permission::DangerLevel::Network,
+                crate::types::ToolCapability::Execute => crate::permission::DangerLevel::System,
+                crate::types::ToolCapability::Destructive => {
+                    crate::permission::DangerLevel::Destructive
+                }
+            })
+            .max()
+            .unwrap_or(crate::permission::DangerLevel::ReadOnly);
         map.insert(tool.function.name.clone(), danger);
     }
     map

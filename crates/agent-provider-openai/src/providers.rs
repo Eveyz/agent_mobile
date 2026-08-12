@@ -174,7 +174,16 @@ fn build_chat_completions_body(
         body["max_tokens"] = json!(max);
     }
     if !tools.is_empty() {
-        body["tools"] = json!(tools);
+        let mapped: Vec<Value> = tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "type": tool.tool_type,
+                    "function": tool.function,
+                })
+            })
+            .collect();
+        body["tools"] = json!(mapped);
         body["tool_choice"] = json!("auto");
     }
     body

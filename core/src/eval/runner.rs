@@ -286,7 +286,7 @@ embedding_enabled = false
     config.default_model = "eval/live".into();
 
     let brain = Brain::from_config(config)?;
-    let manager = RunManager::new(brain);
+    let manager = RunManager::new(brain).with_legacy_tool_defaults();
 
     let prompt = if task.manifest.prompt.trim().is_empty() {
         "Say hello and finish.".to_string()

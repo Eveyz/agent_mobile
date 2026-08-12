@@ -75,7 +75,9 @@ pub async fn bootstrap_runtime(opts: BootstrapOptions) -> anyhow::Result<CliStat
         agent_core::memory::storage::Storage::new(&session_db).expect("Failed to open session DB");
     let session_mgr = Arc::new(SessionManager::new(session_storage.clone()));
 
-    let run_manager = RunManager::new(brain).with_session_manager(session_mgr.clone());
+    let run_manager = RunManager::new(brain)
+        .with_legacy_tool_defaults()
+        .with_session_manager(session_mgr.clone());
 
     let todo_list: Arc<Mutex<TodoList>> = Arc::new(Mutex::new(TodoList::new()));
     let task_board: Arc<Mutex<TaskBoard>> = Arc::new(Mutex::new(TaskBoard::new()));

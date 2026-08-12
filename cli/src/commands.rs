@@ -701,7 +701,7 @@ fn perm_test(state: &CliState, rest: &str) -> CommandOutcome {
     let input = parts.next().unwrap_or("{}").trim();
     let json = if input.is_empty() { "{}" } else { input };
     let mut policy = state.brain.build_permission_policy();
-    let decision = policy.check(tool, json, None, None, None);
+    let decision = policy.check_tool(tool, json, &[]);
     CommandOutcome::info(format!("Decision for '{tool}': {decision:?}"))
 }
 

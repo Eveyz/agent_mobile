@@ -28,6 +28,7 @@ pub mod subagent;
 pub mod tasks;
 pub mod teams;
 pub mod todo;
+pub mod tool_host;
 pub mod tools;
 pub mod trace;
 pub mod types;
@@ -36,6 +37,7 @@ pub mod workflow;
 pub mod worktree;
 
 pub use agent_protocol::{ModelCacheHint, ModelCacheStrategy, ModelRequest, ModelSettings};
+pub use agent_runtime::{EmptyToolHost, ToolHost};
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,
     default_config_path, default_scaffold_config, load_or_init_default,
@@ -63,7 +65,8 @@ pub use tools::{Tool, ToolRegistry, ToolUpdateFn, build_tool_by_name};
 pub use types::{
     AgentEvent, AgentState, ArtifactRef, EventReceiver, EventSender, FunctionCall, FunctionSchema,
     ImageAttachment, Message, MessageDelta, ModelStreamEvent, ReasoningState, Role, StreamEvent,
-    ToolCall, ToolDefinition, ToolExecutionMode, ToolResultRecord,
+    ToolCall, ToolCapability, ToolDefinition, ToolExecutionMode, ToolInvocationContext,
+    ToolOutcome, ToolOutcomeKind, ToolProgress, ToolResultRecord,
 };
 
 // New harness modules

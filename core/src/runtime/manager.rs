@@ -41,6 +41,7 @@ use crate::runtime::steering::{SteerAcceptError, SteeringController};
 use crate::session::SessionManager;
 use crate::types::Message;
 use crate::worktree::WorktreeManager;
+use agent_runtime::{EmptyToolHost, ToolHost};
 
 /// Capacity for the event broadcast channel per Run.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -150,10 +151,16 @@ pub struct RunManager {
     brain: Arc<Brain>,
     model_transport_factory: Arc<dyn ModelTransportFactory>,
     uses_legacy_model_transport_factory: bool,
+    tool_host_source: ToolHostSource,
     runs: Mutex<HashMap<RunId, RunHandle>>,
     /// Optional session store. When set, create_run allocates a canonical
     /// prompt row and terminal events persist the transcript against it.
     session_manager: Option<Arc<SessionManager>>,
+}
+
+enum ToolHostSource {
+    Injected(Arc<dyn ToolHost>),
+    LegacyDefaults,
 }
 
 impl RunManager {
@@ -165,6 +172,7 @@ impl RunManager {
             brain: Arc::new(brain),
             model_transport_factory,
             uses_legacy_model_transport_factory: true,
+            tool_host_source: ToolHostSource::Injected(Arc::new(EmptyToolHost)),
             runs: Mutex::new(HashMap::new()),
             session_manager: None,
         }
@@ -174,6 +182,19 @@ impl RunManager {
     pub fn with_model_transport_factory(mut self, factory: Arc<dyn ModelTransportFactory>) -> Self {
         self.model_transport_factory = factory;
         self.uses_legacy_model_transport_factory = false;
+        self
+    }
+
+    /// Use a host-supplied tool catalog and invocation boundary.
+    pub fn with_tool_host(mut self, tool_host: Arc<dyn ToolHost>) -> Self {
+        self.tool_host_source = ToolHostSource::Injected(tool_host);
+        self
+    }
+
+    /// Compatibility opt-in for legacy CLI/Desktop surfaces. Extracted
+    /// runtimes intentionally start with an empty tool catalog.
+    pub fn with_legacy_tool_defaults(mut self) -> Self {
+        self.tool_host_source = ToolHostSource::LegacyDefaults;
         self
     }
 
@@ -480,6 +501,10 @@ impl RunManager {
             model_transport,
             self.model_transport_factory.clone(),
             model_settings,
+            match &self.tool_host_source {
+                ToolHostSource::Injected(tool_host) => Some(tool_host.clone()),
+                ToolHostSource::LegacyDefaults => None,
+            },
             cmd_rx,
             producer_tx.clone(),
             seq.clone(),
@@ -494,7 +519,9 @@ impl RunManager {
             initial_goal_completed,
             self.session_manager.clone(),
             scoped_tool_factory,
-        ) {
+        )
+        .await
+        {
             Ok(run) => run,
             Err(e) => {
                 if let (Some(sm), Some(pid)) = (self.session_manager.as_ref(), prompt_id.as_ref()) {
