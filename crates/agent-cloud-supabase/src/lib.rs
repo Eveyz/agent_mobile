@@ -6,7 +6,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use agent_protocol::{ArtifactRef, EventDurability, EventEnvelope, RunSnapshot};
+use agent_protocol::{
+    ArtifactRef, ContextRequest, DynamicContext, ErrorCode, EventDurability, EventEnvelope,
+    RunSnapshot, RuntimeError,
+};
+use agent_runtime::ContextProvider;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -18,7 +22,7 @@ pub enum CloudOperation {
         event: EventEnvelope,
     },
     SaveCheckpoint {
-        snapshot: RunSnapshot,
+        snapshot: Box<RunSnapshot>,
         expected_version: Option<u64>,
     },
     RegisterArtifact {
@@ -27,7 +31,7 @@ pub enum CloudOperation {
         bytes: Vec<u8>,
     },
     FinalizeRun {
-        snapshot: RunSnapshot,
+        snapshot: Box<RunSnapshot>,
         terminal_event: EventEnvelope,
         expected_version: Option<u64>,
     },
@@ -81,6 +85,52 @@ pub trait CloudRepository: Send + Sync {
         user_id: &str,
         session_id: &str,
     ) -> Result<Option<VersionedCheckpoint>, CloudError>;
+    async fn load_memory_context(
+        &self,
+        user_id: &str,
+        session_id: Option<&str>,
+        query: &str,
+    ) -> Result<DynamicContext, CloudError>;
+}
+
+/// Runtime context adapter backed by a host-owned cloud repository. It is
+/// composed by the coordinator; `agent-runtime` never depends on this crate.
+pub struct CloudMemoryContext<R> {
+    repository: Arc<R>,
+    user_id: String,
+}
+
+impl<R> CloudMemoryContext<R> {
+    pub fn new(repository: Arc<R>, user_id: impl Into<String>) -> Self {
+        Self {
+            repository,
+            user_id: user_id.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl<R: CloudRepository> ContextProvider for CloudMemoryContext<R> {
+    async fn dynamic_context(
+        &self,
+        request: ContextRequest,
+    ) -> Result<DynamicContext, RuntimeError> {
+        let query = request
+            .conversation
+            .iter()
+            .rev()
+            .find_map(|message| message.content.as_deref())
+            .unwrap_or_default();
+        self.repository
+            .load_memory_context(&self.user_id, request.session_id.as_deref(), query)
+            .await
+            .map_err(|error| RuntimeError {
+                code: ErrorCode::Context,
+                message: error.message,
+                retryable: error.retryable,
+                details: Default::default(),
+            })
+    }
 }
 
 #[async_trait]
@@ -202,34 +252,43 @@ impl FileOutbox {
         })
     }
 
-    async fn persist(&self) -> Result<(), CloudError> {
-        let entries = self.entries.lock().await;
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent).map_err(local_error)?;
-        }
-        let temporary = self.path.with_extension("tmp");
-        std::fs::write(
-            &temporary,
-            serde_json::to_vec(&*entries).map_err(local_error)?,
-        )
-        .map_err(local_error)?;
-        std::fs::rename(temporary, &self.path).map_err(local_error)
+    async fn persist(&self, entries: VecDeque<OutboxEntry>) -> Result<(), CloudError> {
+        let path = self.path.clone();
+        tokio::task::spawn_blocking(move || persist_entries(&path, &entries))
+            .await
+            .map_err(|error| local_error(format!("outbox persistence task failed: {error}")))?
     }
+}
+
+fn persist_entries(path: &PathBuf, entries: &VecDeque<OutboxEntry>) -> Result<(), CloudError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(local_error)?;
+    }
+    let temporary = path.with_extension("tmp");
+    use std::io::Write;
+    let mut file = std::fs::File::create(&temporary).map_err(local_error)?;
+    file.write_all(&serde_json::to_vec(entries).map_err(local_error)?)
+        .map_err(local_error)?;
+    file.sync_all().map_err(local_error)?;
+    std::fs::rename(temporary, path).map_err(local_error)?;
+    if let Some(parent) = path.parent() {
+        std::fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(local_error)?;
+    }
+    Ok(())
 }
 
 #[async_trait]
 impl Outbox for FileOutbox {
     async fn enqueue(&self, entry: OutboxEntry) -> Result<(), CloudError> {
-        {
-            let mut entries = self.entries.lock().await;
-            if !entries.iter().any(|candidate| {
-                candidate.user_id == entry.user_id
-                    && candidate.idempotency_key == entry.idempotency_key
-            }) {
-                entries.push_back(entry);
-            }
+        let mut entries = self.entries.lock().await;
+        if !entries.iter().any(|candidate| {
+            candidate.user_id == entry.user_id && candidate.idempotency_key == entry.idempotency_key
+        }) {
+            entries.push_back(entry);
         }
-        self.persist().await
+        self.persist(entries.clone()).await
     }
 
     async fn ready(&self, user_id: &str, limit: usize) -> Result<Vec<OutboxEntry>, CloudError> {
@@ -246,11 +305,10 @@ impl Outbox for FileOutbox {
     }
 
     async fn acknowledge(&self, user_id: &str, idempotency_key: &str) -> Result<(), CloudError> {
-        self.entries
-            .lock()
-            .await
+        let mut entries = self.entries.lock().await;
+        entries
             .retain(|entry| entry.user_id != user_id || entry.idempotency_key != idempotency_key);
-        self.persist().await
+        self.persist(entries.clone()).await
     }
 
     async fn retry_later(
@@ -260,17 +318,15 @@ impl Outbox for FileOutbox {
         attempts: u32,
         not_before_epoch_ms: u64,
     ) -> Result<(), CloudError> {
-        if let Some(entry) = self
-            .entries
-            .lock()
-            .await
+        let mut entries = self.entries.lock().await;
+        if let Some(entry) = entries
             .iter_mut()
             .find(|entry| entry.user_id == user_id && entry.idempotency_key == idempotency_key)
         {
             entry.attempts = attempts;
             entry.not_before_epoch_ms = not_before_epoch_ms;
         }
-        self.persist().await
+        self.persist(entries.clone()).await
     }
 
     async fn dead_letter(
@@ -279,25 +335,30 @@ impl Outbox for FileOutbox {
         idempotency_key: &str,
         reason: &str,
     ) -> Result<(), CloudError> {
-        let entry = {
-            let mut entries = self.entries.lock().await;
-            let index = entries.iter().position(|entry| {
-                entry.user_id == user_id && entry.idempotency_key == idempotency_key
-            });
-            index.and_then(|index| entries.remove(index))
-        };
-        if let Some(entry) = entry {
+        let mut entries = self.entries.lock().await;
+        let index = entries
+            .iter()
+            .position(|entry| entry.user_id == user_id && entry.idempotency_key == idempotency_key);
+        if let Some(entry) = index.and_then(|index| entries.get(index)).cloned() {
             let dead_path = self.path.with_extension("dead-letter.jsonl");
             let line = serde_json::to_string(&(entry, reason)).map_err(local_error)?;
-            use std::io::Write;
-            let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(dead_path)
-                .map_err(local_error)?;
-            writeln!(file, "{line}").map_err(local_error)?;
+            tokio::task::spawn_blocking(move || -> Result<(), CloudError> {
+                use std::io::Write;
+                let mut file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dead_path)
+                    .map_err(local_error)?;
+                writeln!(file, "{line}").map_err(local_error)?;
+                file.sync_all().map_err(local_error)
+            })
+            .await
+            .map_err(|error| local_error(format!("dead-letter task failed: {error}")))??;
+            if let Some(index) = index {
+                entries.remove(index);
+            }
         }
-        self.persist().await
+        self.persist(entries.clone()).await
     }
 }
 
@@ -344,7 +405,7 @@ impl<R: CloudRepository, O: Outbox> CloudCoordinator<R, O> {
             user_id,
             key,
             CloudOperation::SaveCheckpoint {
-                snapshot,
+                snapshot: Box::new(snapshot),
                 expected_version,
             },
         )
@@ -386,7 +447,7 @@ impl<R: CloudRepository, O: Outbox> CloudCoordinator<R, O> {
             user_id,
             key,
             CloudOperation::FinalizeRun {
-                snapshot,
+                snapshot: Box::new(snapshot),
                 terminal_event,
                 expected_version,
             },
@@ -609,6 +670,29 @@ impl CloudRepository for SupabaseRestRepository {
             serde_json::json!({ "p_user_id": user_id, "p_session_id": session_id }),
         )
         .await
+    }
+
+    async fn load_memory_context(
+        &self,
+        user_id: &str,
+        session_id: Option<&str>,
+        query: &str,
+    ) -> Result<DynamicContext, CloudError> {
+        let response = self
+            .rpc(
+                "load_runtime_memory_context",
+                None,
+                &serde_json::json!({
+                    "p_user_id": user_id,
+                    "p_session_id": session_id,
+                    "p_query": query,
+                }),
+            )
+            .await?;
+        if !response.status().is_success() {
+            return Err(status_error(response.status()));
+        }
+        response.json().await.map_err(http_error)
     }
 }
 

@@ -25,7 +25,9 @@ flowchart TB
 - `RuntimeEvent` carries transient streaming updates and durable recovery
   points. `RunSnapshot` is the host-persistable checkpoint.
 
-`AgentRuntime` owns immutable dependencies. Each `RunHandle` exposes only an
+`AgentRuntime` owns immutable baseline dependencies; each worker has a private
+dependency selection so model recovery/switching never mutates other runs.
+Each `RunHandle` exposes only an
 event subscription, commands, cancellation, identity, and snapshot access.
 Dropping the last handle cancels its worker.
 
@@ -34,6 +36,14 @@ execution is limited by opaque read/write keys returned by `ToolHost`; the
 runtime never interprets paths, commands, or device resources. Pending
 approval, clarification, and completed tool outcomes are checkpointed so a
 restart can resume without repeating tool side effects.
+
+Snapshots also carry the active typed model settings, opaque reasoning state,
+catalog-bound approved-run policy state, pending steering, active-turn marker,
+and monotonic sequence. A host that enables model switching supplies
+`ModelTransportFactory`, allowing resume to rebuild the selected provider
+without the runtime knowing its wire format. `resume_checkpoint` continues an
+interrupted turn without appending a duplicate user message; `resume` appends
+an explicit new host input.
 
 ## Persistence boundary
 

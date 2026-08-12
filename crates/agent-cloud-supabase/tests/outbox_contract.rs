@@ -2,10 +2,13 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use agent_cloud_supabase::{
-    CloudCoordinator, CloudError, CloudRepository, FileOutbox, InMemoryOutbox, Outbox, OutboxEntry,
-    VersionedCheckpoint,
+    CloudCoordinator, CloudError, CloudMemoryContext, CloudRepository, FileOutbox, InMemoryOutbox,
+    Outbox, OutboxEntry, VersionedCheckpoint,
 };
-use agent_protocol::{EventEnvelope, Message, RunSnapshot, RuntimeEvent};
+use agent_protocol::{
+    ContextRequest, DynamicContext, EventEnvelope, Message, RunSnapshot, RuntimeEvent,
+};
+use agent_runtime::ContextProvider;
 use async_trait::async_trait;
 
 #[derive(Default)]
@@ -49,6 +52,32 @@ impl CloudRepository for RecordingRepository {
     ) -> Result<Option<VersionedCheckpoint>, CloudError> {
         Ok(None)
     }
+
+    async fn load_memory_context(
+        &self,
+        _user_id: &str,
+        _session_id: Option<&str>,
+        _query: &str,
+    ) -> Result<DynamicContext, CloudError> {
+        Ok(DynamicContext {
+            content: "cloud memory".into(),
+            metadata: BTreeMap::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn memory_repository_composes_as_a_runtime_context_provider() {
+    let provider = CloudMemoryContext::new(Arc::new(RecordingRepository::default()), "user-a");
+    let dynamic = provider
+        .dynamic_context(ContextRequest {
+            session_id: Some("session-a".into()),
+            conversation: vec![Message::user("query")],
+            ..ContextRequest::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(dynamic.content, "cloud memory");
 }
 
 fn event(sequence: u64, payload: RuntimeEvent) -> EventEnvelope {

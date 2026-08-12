@@ -38,8 +38,9 @@ async fn json_binding_exposes_start_events_snapshot_and_shutdown() {
 
     loop {
         let json = binding.next_event(run_id.clone()).await.unwrap();
-        let event: agent_protocol::EventEnvelope = serde_json::from_str(&json).unwrap();
-        if matches!(event.event, RuntimeEvent::RunCompleted { .. }) {
+        let item: agent_protocol::EventStreamItem = serde_json::from_str(&json).unwrap();
+        if matches!(item, agent_protocol::EventStreamItem::Event { envelope } if matches!(envelope.event, RuntimeEvent::RunCompleted { .. }))
+        {
             break;
         }
     }
@@ -53,6 +54,54 @@ async fn json_binding_exposes_start_events_snapshot_and_shutdown() {
         .await
         .expect_err("shutdown must close the binding");
     assert_eq!(error.code, "binding_closed");
+}
+
+#[tokio::test]
+async fn slow_consumer_receives_a_typed_gap_with_recovery_snapshot() {
+    let deltas = (0..16)
+        .map(|_| ModelStreamEvent::TextDelta("x".into()))
+        .chain(std::iter::once(ModelStreamEvent::Done))
+        .collect::<Vec<_>>();
+    let mut runtime_config = RuntimeConfig::new(ModelSettings {
+        model_id: "mock".into(),
+        max_context_tokens: 8_192,
+        max_output_tokens: Some(512),
+        max_iterations: 4,
+    });
+    runtime_config.event_capacity = 4;
+    let runtime = AgentRuntime::builder()
+        .model(ScriptedModel::new([deltas]))
+        .config(runtime_config)
+        .build()
+        .unwrap();
+    let binding = FlutterBinding::initialize(runtime);
+    let request = StartRunRequest {
+        input: Message::user("hi"),
+        history: Vec::new(),
+        checkpoint: None,
+        session_id: None,
+        metadata: BTreeMap::new(),
+    };
+    let run_id = binding
+        .start(serde_json::to_string(&request).unwrap())
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let value: serde_json::Value =
+        serde_json::from_str(&binding.next_event(run_id.clone()).await.unwrap()).unwrap();
+    assert_eq!(value["stream"], "gap");
+    assert_eq!(value["snapshot"]["run_id"], run_id);
+    let watermark = value["snapshot"]["sequence"].as_u64().unwrap();
+    let state: agent_protocol::RunState =
+        serde_json::from_value(value["snapshot"]["state"].clone()).unwrap();
+    if !state.is_terminal() {
+        let next: agent_protocol::EventStreamItem =
+            serde_json::from_str(&binding.next_event(run_id.clone()).await.unwrap()).unwrap();
+        if let agent_protocol::EventStreamItem::Event { envelope } = next {
+            assert!(envelope.sequence > watermark);
+        }
+    }
+    binding.shutdown().await;
 }
 
 #[test]

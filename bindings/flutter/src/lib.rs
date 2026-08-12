@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use agent_protocol::{Message, RunSnapshot, RuntimeCommand, StartRunRequest};
+use agent_protocol::{EventStreamItem, Message, RunSnapshot, RuntimeCommand, StartRunRequest};
 use agent_runtime::{AgentRuntime, RunHandle};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, broadcast};
@@ -46,7 +46,12 @@ impl From<serde_json::Error> for BindingError {
 
 struct BoundRun {
     handle: RunHandle,
-    events: Mutex<broadcast::Receiver<agent_protocol::EventEnvelope>>,
+    events: Mutex<EventCursor>,
+}
+
+struct EventCursor {
+    receiver: broadcast::Receiver<agent_protocol::EventEnvelope>,
+    pending: Option<agent_protocol::EventEnvelope>,
 }
 
 pub struct FlutterBinding {
@@ -84,13 +89,13 @@ impl FlutterBinding {
         let _lifecycle = self.lifecycle.lock().await;
         self.ensure_open()?;
         let snapshot: RunSnapshot = from_json(&snapshot_json)?;
-        let input: Message = from_json(&input_json)?;
+        let input: Option<Message> = from_json(&input_json)?;
         let metadata: BTreeMap<String, serde_json::Value> = from_json(&metadata_json)?;
-        let handle = self
-            .runtime
-            .resume(snapshot, input, metadata)
-            .await
-            .map_err(runtime_error)?;
+        let handle = match input {
+            Some(input) => self.runtime.resume(snapshot, input, metadata).await,
+            None => self.runtime.resume_checkpoint(snapshot, metadata).await,
+        }
+        .map_err(runtime_error)?;
         self.insert(handle).await
     }
 
@@ -104,18 +109,32 @@ impl FlutterBinding {
     /// by repeatedly awaiting the method; no runtime lock is held across await.
     pub async fn next_event(&self, run_id: String) -> Result<String, BindingError> {
         let run = self.bound_run(&run_id).await?;
-        let mut receiver = run.events.lock().await;
-        let event = receiver.recv().await.map_err(|error| match error {
-            broadcast::error::RecvError::Lagged(skipped) => BindingError {
-                code: "event_sequence_gap".into(),
-                message: format!("consumer lagged by {skipped} events; recover with snapshot"),
-            },
-            broadcast::error::RecvError::Closed => BindingError {
-                code: "event_stream_closed".into(),
-                message: "event stream closed".into(),
-            },
-        })?;
-        to_json(&event)
+        let mut cursor = run.events.lock().await;
+        let event = if let Some(event) = cursor.pending.take() {
+            event
+        } else {
+            match cursor.receiver.recv().await {
+                Ok(event) => event,
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    let snapshot = run.handle.snapshot().await.map_err(runtime_error)?;
+                    while let Ok(envelope) = cursor.receiver.try_recv() {
+                        if envelope.sequence > snapshot.sequence {
+                            cursor.pending = Some(envelope);
+                            break;
+                        }
+                    }
+                    let gap = EventStreamItem::Gap { skipped, snapshot };
+                    return to_json(&gap);
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(BindingError {
+                        code: "event_stream_closed".into(),
+                        message: "event stream closed".into(),
+                    });
+                }
+            }
+        };
+        to_json(&EventStreamItem::Event { envelope: event })
     }
 
     pub async fn snapshot(&self, run_id: String) -> Result<String, BindingError> {
@@ -174,7 +193,10 @@ impl FlutterBinding {
             run_id.clone(),
             Arc::new(BoundRun {
                 handle,
-                events: Mutex::new(events),
+                events: Mutex::new(EventCursor {
+                    receiver: events,
+                    pending: None,
+                }),
             }),
         );
         Ok(run_id)
@@ -200,7 +222,7 @@ async fn wait_for_terminal(handle: &RunHandle) {
             {
                 return;
             }
-            tokio::task::yield_now().await;
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await;

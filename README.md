@@ -33,7 +33,8 @@ loop.
 
 The runtime has no default model, tools, filesystem, database, process, or
 environment configuration. A host supplies `ModelTransport`, `ToolHost`,
-`ContextProvider`, `ToolPolicy`, and typed `RuntimeConfig`.
+`ContextProvider`, `ToolPolicy`, and typed `RuntimeConfig`; optional model
+switch/recovery uses an injected `ModelTransportFactory`.
 
 ```rust,no_run
 use agent_runtime::{AgentRuntime, RuntimeConfig};

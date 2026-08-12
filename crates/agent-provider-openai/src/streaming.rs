@@ -53,7 +53,10 @@ impl SseParser {
                                 }
                                 Err(e) => {
                                     debug!(error = %e, %data, "SSE parse error");
-                                    continue;
+                                    return Some((
+                                        Err(anyhow::anyhow!("invalid provider SSE payload: {e}")),
+                                        (resp, buffer, done, pending),
+                                    ));
                                 }
                             }
                         }
@@ -324,6 +327,12 @@ fn cache_usage_snapshot_event(v: &Value) -> Option<StreamEvent> {
 #[cfg(test)]
 mod parse_sse_tests {
     use super::*;
+
+    #[test]
+    fn malformed_provider_payload_is_rejected() {
+        let error = parse_sse_data("{not-json").unwrap_err();
+        assert!(!error.to_string().is_empty());
+    }
 
     #[test]
     fn finish_reason_stop_without_usage_preserves_content() {

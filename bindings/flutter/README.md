@@ -13,7 +13,11 @@ opaque binding handles, and opaque run IDs for:
 
 `agent_flutter_initialize` accepts OpenAI-compatible BYOK endpoint/model JSON;
 all returned strings must be released with `agent_flutter_string_free`.
-Consumers that receive `event_sequence_gap` recover from `snapshot`.
+Slow consumers receive a typed `{ "stream": "gap" }` payload containing
+`skipped` and the recovery `snapshot`; consuming token deltas never blocks the
+runtime. Normal items are `{ "stream": "event", "envelope": ... }`.
+Pass JSON `null` as `input_json` to `agent_flutter_resume` when continuing an
+interrupted checkpoint without appending a new user message.
 
 The higher-level Rust facade remains injectable for custom model/tool/context
 composition. Generated Dart wrappers and product lifecycle code stay outside

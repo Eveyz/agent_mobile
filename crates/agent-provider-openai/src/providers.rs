@@ -6,7 +6,6 @@
 
 use crate::ApiMode;
 use agent_protocol::{ImageAttachment, Message, ReasoningState, Role, ToolDefinition};
-use base64::Engine;
 use serde_json::{Value, json};
 
 fn strip_thinking_in_content(content: &str) -> String {
@@ -306,14 +305,19 @@ fn user_content_anthropic(msg: &Message, include_images: bool) -> Value {
 }
 
 fn image_base64_parts(image: &ImageAttachment) -> Option<(String, String)> {
-    let bytes = std::fs::read(&image.path).ok()?;
-    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some((image.mime_type.clone(), data))
+    let prefix = format!("data:{};base64,", image.mime_type);
+    image
+        .url
+        .strip_prefix(&prefix)
+        .map(|data| (image.mime_type.clone(), data.to_owned()))
 }
 
 fn image_data_url(image: &ImageAttachment) -> Option<String> {
-    let (mime, data) = image_base64_parts(image)?;
-    Some(format!("data:{mime};base64,{data}"))
+    if image.url.starts_with("data:") || image.url.starts_with("https://") {
+        Some(image.url.clone())
+    } else {
+        None
+    }
 }
 
 /// OpenAI Responses API: flatten history into `input` items, round-tripping

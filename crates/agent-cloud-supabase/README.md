@@ -11,6 +11,7 @@ The REST implementation expects host-owned RPCs named:
 - `register_runtime_artifact`;
 - `finalize_runtime_run` for terminal event + checkpoint atomic commit;
 - `load_runtime_checkpoint` and `load_runtime_session_snapshot`.
+- `load_runtime_memory_context` for optional host-injected dynamic context.
 
 The database must enforce uniqueness for `(user_id, run_id, sequence)` and
 `(user_id, idempotency_key)`. `InMemoryOutbox` is deterministic test storage;

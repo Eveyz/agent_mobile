@@ -1,12 +1,14 @@
 use std::collections::{BTreeMap, HashMap};
+use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use agent_protocol::{
-    ApprovalChoice, ApprovalRequest, ContextRequest, ErrorCode, EventEnvelope, FunctionCall,
-    Message, ModelRequest, ModelSettings, ModelStreamEvent, RunSnapshot, RunState, RuntimeCommand,
+    ApprovalChoice, ApprovalRequest, ApprovedTool, CacheUsage, ContextRequest, ErrorCode,
+    EventEnvelope, FunctionCall, Message, ModelCacheHint, ModelCacheStrategy, ModelRequest,
+    ModelSettings, ModelStreamEvent, ReasoningState, Role, RunSnapshot, RunState, RuntimeCommand,
     RuntimeError, RuntimeEvent, StartRunRequest, ToolCall, ToolCatalogContext, ToolDefinition,
     ToolExecutionMode, ToolInvocationContext, ToolOutcome, ToolOutcomeKind, ToolProgress,
     ToolResultRecord, ToolSchedulingHint,
@@ -17,28 +19,24 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     AllowAllPolicy, ContextProvider, EmptyContextProvider, EmptyToolHost, ModelTransport,
-    PolicyDecision, ToolHost, ToolPolicy,
+    ModelTransportFactory, PolicyDecision, ToolHost, ToolPolicy,
 };
 
-const EVENT_CAPACITY: usize = 1024;
+const DEFAULT_EVENT_CAPACITY: usize = 1024;
 
 pub trait IdGenerator: Send + Sync {
     fn next_id(&self, kind: &str) -> String;
 }
 
 pub struct ProcessIdGenerator {
-    prefix: String,
+    entropy: std::collections::hash_map::RandomState,
     counter: AtomicU64,
 }
 
 impl Default for ProcessIdGenerator {
     fn default() -> Self {
-        let epoch_nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
         Self {
-            prefix: format!("{epoch_nanos:032x}"),
+            entropy: std::collections::hash_map::RandomState::new(),
             counter: AtomicU64::new(1),
         }
     }
@@ -46,8 +44,16 @@ impl Default for ProcessIdGenerator {
 
 impl IdGenerator for ProcessIdGenerator {
     fn next_id(&self, kind: &str) -> String {
-        let value = self.counter.fetch_add(1, Ordering::Relaxed);
-        format!("{kind}-{}-{value:016x}", self.prefix)
+        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let first = self.entropy.hash_one((kind, timestamp, counter));
+        let second = self
+            .entropy
+            .hash_one((counter, timestamp.rotate_left(41), kind));
+        format!("{kind}-{timestamp:032x}-{:016x}{:016x}", first, second)
     }
 }
 
@@ -57,10 +63,12 @@ pub struct RuntimeConfig {
     pub principles: String,
     pub model: ModelSettings,
     pub model_retries: usize,
+    pub model_idle_timeout: Duration,
     pub tool_timeout: Duration,
     pub tool_execution_mode: ToolExecutionMode,
     pub compaction_threshold: f32,
     pub retain_recent_messages: usize,
+    pub event_capacity: usize,
 }
 
 impl RuntimeConfig {
@@ -70,10 +78,12 @@ impl RuntimeConfig {
             principles: String::new(),
             model,
             model_retries: 2,
+            model_idle_timeout: Duration::from_secs(120),
             tool_timeout: Duration::from_secs(120),
             tool_execution_mode: ToolExecutionMode::Parallel,
             compaction_threshold: 0.85,
             retain_recent_messages: 12,
+            event_capacity: DEFAULT_EVENT_CAPACITY,
         }
     }
 }
@@ -81,6 +91,7 @@ impl RuntimeConfig {
 #[derive(Clone)]
 struct RuntimeDependencies {
     model: Arc<dyn ModelTransport>,
+    model_factory: Option<Arc<dyn ModelTransportFactory>>,
     tools: Arc<dyn ToolHost>,
     context: Arc<dyn ContextProvider>,
     policy: Arc<dyn ToolPolicy>,
@@ -95,6 +106,7 @@ pub struct AgentRuntime {
 
 pub struct AgentRuntimeBuilder {
     model: Option<Arc<dyn ModelTransport>>,
+    model_factory: Option<Arc<dyn ModelTransportFactory>>,
     tools: Arc<dyn ToolHost>,
     context: Arc<dyn ContextProvider>,
     policy: Arc<dyn ToolPolicy>,
@@ -106,6 +118,7 @@ impl AgentRuntime {
     pub fn builder() -> AgentRuntimeBuilder {
         AgentRuntimeBuilder {
             model: None,
+            model_factory: None,
             tools: Arc::new(EmptyToolHost),
             context: Arc::new(EmptyContextProvider),
             policy: Arc::new(AllowAllPolicy),
@@ -115,6 +128,14 @@ impl AgentRuntime {
     }
 
     pub async fn start(&self, request: StartRunRequest) -> Result<RunHandle, RuntimeError> {
+        self.start_request(request, true).await
+    }
+
+    async fn start_request(
+        &self,
+        request: StartRunRequest,
+        include_input: bool,
+    ) -> Result<RunHandle, RuntimeError> {
         let seed = request.checkpoint.clone();
         if seed
             .as_ref()
@@ -160,25 +181,45 @@ impl AgentRuntime {
         initial_snapshot.rolling_summary = rolling_summary.clone();
         initial_snapshot.sequence = sequence;
         initial_snapshot.metadata.extend(request.metadata.clone());
+        let mut worker_dependencies = self.dependencies.clone();
+        if let Some(settings) = initial_snapshot.model_settings.clone() {
+            if settings.model_id != worker_dependencies.config.model.model_id {
+                let factory = worker_dependencies.model_factory.as_ref().ok_or_else(|| {
+                    runtime_error(
+                        ErrorCode::Configuration,
+                        "resuming a switched model requires a ModelTransportFactory",
+                        false,
+                    )
+                })?;
+                let selection = factory.create(&settings.model_id)?;
+                worker_dependencies.model = selection.transport;
+            }
+            worker_dependencies.config.model = settings;
+        } else {
+            initial_snapshot.model_settings = Some(worker_dependencies.config.model.clone());
+        }
 
         let iteration = initial_snapshot.iteration;
+        let turn_started = initial_snapshot.turn_started;
         let pending_steers = initial_snapshot.steering_queue.clone();
+        let approved_tools = initial_snapshot.approved_tools.clone();
+        let runtime_metadata = initial_snapshot.metadata.clone();
         let snapshot = Arc::new(RwLock::new(initial_snapshot));
         let cancellation = CancellationToken::new();
         let (commands, command_rx) = mpsc::unbounded_channel();
-        let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (events, _) = broadcast::channel(self.dependencies.config.event_capacity);
         let initial_events = events.subscribe();
         let next_sequence = Arc::new(AtomicU64::new(sequence));
 
         let worker = Worker {
-            dependencies: self.dependencies.clone(),
+            dependencies: worker_dependencies,
             run_id: run_id.clone(),
             session_id: session_id.clone(),
-            metadata: request.metadata,
+            metadata: runtime_metadata,
             conversation,
             model_window,
             rolling_summary,
-            input: Some(request.input),
+            input: include_input.then_some(request.input),
             command_rx,
             events: events.clone(),
             snapshot: snapshot.clone(),
@@ -186,7 +227,9 @@ impl AgentRuntime {
             next_sequence: next_sequence.clone(),
             state: resumed_state,
             iteration,
+            turn_started,
             pending_steers,
+            approved_tools,
         };
         tokio::spawn(worker.run());
 
@@ -209,13 +252,36 @@ impl AgentRuntime {
         input: Message,
         metadata: BTreeMap<String, serde_json::Value>,
     ) -> Result<RunHandle, RuntimeError> {
-        self.start(StartRunRequest {
-            input,
-            history: Vec::new(),
-            session_id: snapshot.session_id.clone(),
-            checkpoint: Some(snapshot),
-            metadata,
-        })
+        self.start_request(
+            StartRunRequest {
+                input,
+                history: Vec::new(),
+                session_id: snapshot.session_id.clone(),
+                checkpoint: Some(snapshot),
+                metadata,
+            },
+            true,
+        )
+        .await
+    }
+
+    /// Continue an interrupted non-terminal checkpoint without appending a
+    /// second user message.
+    pub async fn resume_checkpoint(
+        &self,
+        snapshot: RunSnapshot,
+        metadata: BTreeMap<String, serde_json::Value>,
+    ) -> Result<RunHandle, RuntimeError> {
+        self.start_request(
+            StartRunRequest {
+                input: Message::user(""),
+                history: Vec::new(),
+                session_id: snapshot.session_id.clone(),
+                checkpoint: Some(snapshot),
+                metadata,
+            },
+            false,
+        )
         .await
     }
 }
@@ -228,6 +294,16 @@ impl AgentRuntimeBuilder {
 
     pub fn model_shared(mut self, model: Arc<dyn ModelTransport>) -> Self {
         self.model = Some(model);
+        self
+    }
+
+    pub fn model_factory<T: ModelTransportFactory + 'static>(mut self, factory: T) -> Self {
+        self.model_factory = Some(Arc::new(factory));
+        self
+    }
+
+    pub fn model_factory_shared(mut self, factory: Arc<dyn ModelTransportFactory>) -> Self {
+        self.model_factory = Some(factory);
         self
     }
 
@@ -291,16 +367,46 @@ impl AgentRuntimeBuilder {
                 false,
             )
         })?;
-        if config.model.max_iterations == 0 || config.model.max_context_tokens == 0 {
+        if config.model.max_iterations == 0
+            || config.model.max_context_tokens == 0
+            || config.event_capacity == 0
+        {
             return Err(runtime_error(
                 ErrorCode::Configuration,
-                "model token and iteration limits must be greater than zero",
+                "model token, iteration, and event capacity limits must be greater than zero",
+                false,
+            ));
+        }
+        if config
+            .model
+            .max_output_tokens
+            .is_some_and(|output| output as usize >= config.model.max_context_tokens)
+        {
+            return Err(runtime_error(
+                ErrorCode::Configuration,
+                "max_output_tokens must be smaller than max_context_tokens",
+                false,
+            ));
+        }
+        if !(0.0..=1.0).contains(&config.compaction_threshold) || config.compaction_threshold == 0.0
+        {
+            return Err(runtime_error(
+                ErrorCode::Configuration,
+                "compaction_threshold must be greater than zero and at most one",
+                false,
+            ));
+        }
+        if config.model_idle_timeout.is_zero() || config.tool_timeout.is_zero() {
+            return Err(runtime_error(
+                ErrorCode::Configuration,
+                "model and tool timeouts must be greater than zero",
                 false,
             ));
         }
         Ok(AgentRuntime {
             dependencies: RuntimeDependencies {
                 model,
+                model_factory: self.model_factory,
                 tools: self.tools,
                 context: self.context,
                 policy: self.policy,
@@ -345,14 +451,16 @@ impl RunHandle {
         self.inner
             .initial_events
             .lock()
-            .expect("initial event receiver poisoned")
-            .take()
+            .ok()
+            .and_then(|mut receiver| receiver.take())
             .unwrap_or_else(|| self.inner.events.subscribe())
     }
 
     pub fn command(&self, command: RuntimeCommand) -> Result<(), RuntimeError> {
         if matches!(command, RuntimeCommand::Cancel) {
             self.inner.cancellation.cancel();
+            let _ = self.inner.commands.send(command);
+            return Ok(());
         }
         self.inner
             .commands
@@ -385,7 +493,9 @@ struct Worker {
     next_sequence: Arc<AtomicU64>,
     state: RunState,
     iteration: usize,
+    turn_started: bool,
     pending_steers: Vec<Message>,
+    approved_tools: Vec<ApprovedTool>,
 }
 
 #[derive(Default)]
@@ -403,18 +513,23 @@ enum TurnControl {
 
 impl Worker {
     async fn run(mut self) {
-        self.transition(RunState::Running).await;
         self.emit(RuntimeEvent::RunStarted).await;
+        if self.state == RunState::Paused {
+            if let Err(error) = self.pause_until_resumed().await {
+                self.failed(error).await;
+                return;
+            }
+        } else {
+            self.transition(RunState::Running).await;
+        }
         let pending_tools = self.snapshot.read().await.pending_tools.clone();
         if !pending_tools.is_empty() {
-            let catalog = match self
-                .dependencies
-                .tools
-                .catalog(ToolCatalogContext {
+            let catalog = match tokio::select! {
+                _ = self.cancellation.cancelled() => Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
+                result = self.dependencies.tools.catalog(ToolCatalogContext {
                     metadata: self.metadata.clone(),
-                })
-                .await
-            {
+                }) => result,
+            } {
                 Ok(catalog) => catalog,
                 Err(error) => {
                     self.failed(error).await;
@@ -428,6 +543,12 @@ impl Worker {
         }
         if let Some(input) = self.input.take() {
             self.push_message(input);
+            self.checkpoint().await;
+        }
+        if self.turn_started {
+            self.iteration = self.iteration.saturating_add(1);
+            self.turn_started = false;
+            self.checkpoint().await;
         }
 
         loop {
@@ -450,8 +571,13 @@ impl Worker {
                 index: self.iteration,
             })
             .await;
+            self.turn_started = true;
+            self.checkpoint().await;
             match self.model_turn().await {
-                Ok(TurnControl::Continue) => self.iteration += 1,
+                Ok(TurnControl::Continue) => {
+                    self.iteration += 1;
+                    self.turn_started = false;
+                }
                 Ok(TurnControl::Complete(message)) => {
                     self.transition(RunState::Completed).await;
                     self.checkpoint().await;
@@ -474,32 +600,30 @@ impl Worker {
     }
 
     async fn model_turn(&mut self) -> Result<TurnControl, RuntimeError> {
-        let catalog = self
-            .dependencies
-            .tools
-            .catalog(ToolCatalogContext {
+        let catalog = tokio::select! {
+            _ = self.cancellation.cancelled() => return Ok(TurnControl::Cancelled),
+            result = self.dependencies.tools.catalog(ToolCatalogContext {
                 metadata: self.metadata.clone(),
-            })
-            .await?;
-        let dynamic = self
-            .dependencies
-            .context
-            .dynamic_context(ContextRequest {
+            }) => result?,
+        };
+        let dynamic = tokio::select! {
+            _ = self.cancellation.cancelled() => return Ok(TurnControl::Cancelled),
+            result = self.dependencies.context.dynamic_context(ContextRequest {
                 run_id: Some(self.run_id.clone()),
                 session_id: self.session_id.clone(),
                 iteration: self.iteration,
                 conversation: self.conversation.clone(),
                 metadata: self.metadata.clone(),
-            })
-            .await?;
-        let messages = self.assemble_context(&dynamic.content, &catalog);
+            }) => result?,
+        };
+        let messages = self.assemble_context(&dynamic.content, &catalog)?;
         let request = ModelRequest {
             model: self.dependencies.config.model.model_id.clone(),
             max_output_tokens: self.dependencies.config.model.max_output_tokens,
             messages,
             tools: catalog.clone(),
             required_tool: None,
-            cache_hint: None,
+            cache_hint: Some(self.cache_hint(&dynamic.content)),
             metadata: self.metadata.clone(),
         };
 
@@ -508,6 +632,7 @@ impl Worker {
         let mut emitted = false;
         let mut text = String::new();
         let mut reasoning = String::new();
+        let mut opaque_reasoning = ReasoningState::default();
         let mut partial_tools: HashMap<usize, PartialToolCall> = HashMap::new();
         let turn_cancel = self.cancellation.child_token();
 
@@ -535,6 +660,12 @@ impl Worker {
                             Some(RuntimeCommand::Cancel) | None => return Ok(TurnControl::Cancelled),
                             Some(RuntimeCommand::Steer { message }) => {
                                 self.pending_steers.push(*message);
+                                self.checkpoint().await;
+                                turn_cancel.cancel();
+                                return Ok(TurnControl::Continue);
+                            }
+                            Some(RuntimeCommand::SwitchModel { model }) => {
+                                self.switch_model(&model).await?;
                                 turn_cancel.cancel();
                                 return Ok(TurnControl::Continue);
                             }
@@ -542,7 +673,14 @@ impl Worker {
                             Some(_) => {}
                         }
                     }
-                    event = stream.next() => match event {
+                    event = tokio::time::timeout(self.dependencies.config.model_idle_timeout, stream.next()) => match event {
+                        Err(_) if !emitted && attempts < self.dependencies.config.model_retries => {
+                            attempts += 1;
+                            retry = true;
+                            break;
+                        }
+                        Err(_) => return Err(runtime_error(ErrorCode::ModelTransport, "model stream timed out", true)),
+                        Ok(event) => match event {
                         Some(Ok(ModelStreamEvent::TextDelta(delta))) => {
                             emitted = true;
                             text.push_str(&delta);
@@ -560,14 +698,33 @@ impl Worker {
                             if let Some(name) = function_name { partial.name.push_str(&name); }
                             if let Some(arguments) = arguments_delta { partial.arguments.push_str(&arguments); }
                         }
-                        Some(Ok(ModelStreamEvent::Done | ModelStreamEvent::CompleteWithUsage { .. })) | None => break,
-                        Some(Ok(ModelStreamEvent::ReasoningBlob { .. } | ModelStreamEvent::CacheUsage { .. })) => {}
+                        Some(Ok(ModelStreamEvent::ReasoningBlob { encrypted_content, signature, summary })) => {
+                            emitted = true;
+                            if encrypted_content.is_some() { opaque_reasoning.encrypted_content = encrypted_content; }
+                            if signature.is_some() { opaque_reasoning.signature = signature; }
+                            if summary.is_some() { opaque_reasoning.summary = summary; }
+                        }
+                        Some(Ok(ModelStreamEvent::CacheUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens })) => {
+                            self.emit(RuntimeEvent::ModelCacheUsage { usage: CacheUsage {
+                                hit_tokens: prompt_cache_hit_tokens.unwrap_or_default(),
+                                miss_tokens: prompt_cache_miss_tokens.unwrap_or_default(),
+                            }}).await;
+                        }
+                        Some(Ok(ModelStreamEvent::CompleteWithUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens })) => {
+                            self.emit(RuntimeEvent::ModelCacheUsage { usage: CacheUsage {
+                                hit_tokens: prompt_cache_hit_tokens.unwrap_or_default(),
+                                miss_tokens: prompt_cache_miss_tokens.unwrap_or_default(),
+                            }}).await;
+                            break;
+                        }
+                        Some(Ok(ModelStreamEvent::Done)) | None => break,
                         Some(Err(error)) if error.retryable && !emitted && attempts < self.dependencies.config.model_retries => {
                             attempts += 1;
                             retry = true;
                             break;
                         }
                         Some(Err(error)) => return Err(error),
+                        },
                     }
                 }
             }
@@ -600,8 +757,10 @@ impl Worker {
             Message::assistant_with_tools(&text, tool_calls.clone())
         };
         if !reasoning.is_empty() {
-            assistant =
-                assistant.with_reasoning(agent_protocol::ReasoningState::from_text(reasoning));
+            opaque_reasoning.text = Some(reasoning);
+        }
+        if !opaque_reasoning.is_empty() {
+            assistant = assistant.with_reasoning(opaque_reasoning);
         }
         self.push_message(assistant.clone());
         self.checkpoint().await;
@@ -632,8 +791,17 @@ impl Worker {
                 .iter()
                 .find(|definition| definition.function.name == call.function.name)
                 .map_or(&[][..], |definition| definition.capabilities.as_slice());
+            let definition = catalog
+                .iter()
+                .find(|definition| definition.function.name == call.function.name);
             decisions.push(
-                if pending_approval
+                if definition.is_some_and(|definition| {
+                    self.approved_tools.iter().any(|approved| {
+                        approved.name == call.function.name && approved.definition == *definition
+                    })
+                }) {
+                    PolicyDecision::Allow
+                } else if pending_approval
                     .as_ref()
                     .is_some_and(|request| request.tool_call.id == call.id)
                 {
@@ -678,7 +846,20 @@ impl Worker {
                     continue;
                 }
                 PolicyDecision::Ask { reason } => {
-                    if !self.await_approval(call.clone(), reason).await? {
+                    let choice = self.await_approval(call.clone(), reason).await?;
+                    if matches!(choice, ApprovalChoice::AllowRun) {
+                        if let Some(definition) = catalog
+                            .iter()
+                            .find(|definition| definition.function.name == call.function.name)
+                        {
+                            self.approved_tools.push(ApprovedTool {
+                                name: call.function.name.clone(),
+                                definition: definition.clone(),
+                            });
+                        }
+                        self.checkpoint().await;
+                    }
+                    if matches!(choice, ApprovalChoice::Deny) {
                         self.record_tool_outcome(
                             call,
                             ToolOutcome {
@@ -843,11 +1024,8 @@ impl Worker {
     }
 
     async fn emit_tool_progress(&self, call_id: String, progress: ToolProgress) {
-        self.emit(RuntimeEvent::ToolProgress {
-            call_id,
-            progress: serde_json::to_value(progress).unwrap_or_default(),
-        })
-        .await;
+        self.emit(RuntimeEvent::ToolProgress { call_id, progress })
+            .await;
     }
 
     async fn hints_are_parallel_safe(
@@ -858,12 +1036,11 @@ impl Worker {
         let mut hints = Vec::new();
         for (call, decision) in calls.iter().zip(decisions) {
             if matches!(decision, PolicyDecision::Allow) {
-                hints.push(
-                    self.dependencies
-                        .tools
-                        .scheduling_hint(call, &self.tool_context())
-                        .await?,
-                );
+                let context = self.tool_context();
+                hints.push(tokio::select! {
+                    _ = self.cancellation.cancelled() => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
+                    result = self.dependencies.tools.scheduling_hint(call, &context) => result?,
+                });
             }
         }
         Ok(!hints.iter().enumerate().any(|(index, left)| {
@@ -910,7 +1087,7 @@ impl Worker {
         &mut self,
         call: ToolCall,
         reason: String,
-    ) -> Result<bool, RuntimeError> {
+    ) -> Result<ApprovalChoice, RuntimeError> {
         let existing = self.snapshot.read().await.pending_approval.clone();
         let request = existing
             .filter(|request| request.tool_call.id == call.id)
@@ -934,9 +1111,13 @@ impl Worker {
                         self.checkpoint().await;
                         self.emit(RuntimeEvent::ApprovalResolved { prompt_id, choice: choice.clone() }).await;
                         self.transition(RunState::Running).await;
-                        return Ok(matches!(choice, ApprovalChoice::AllowOnce | ApprovalChoice::AllowRun));
+                        return Ok(choice);
                     }
-                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(*message),
+                    Some(RuntimeCommand::Steer { message }) => {
+                        self.pending_steers.push(*message);
+                        self.checkpoint().await;
+                    }
+                    Some(RuntimeCommand::SwitchModel { model }) => self.switch_model(&model).await?,
                     Some(RuntimeCommand::Cancel) | None => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
                     Some(_) => {}
                 }
@@ -946,15 +1127,21 @@ impl Worker {
 
     async fn pause_until_resumed(&mut self) -> Result<(), RuntimeError> {
         self.transition(RunState::Paused).await;
+        self.checkpoint().await;
         loop {
             tokio::select! {
                 _ = self.cancellation.cancelled() => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
                 command = self.command_rx.recv() => match command {
                     Some(RuntimeCommand::Resume) => {
                         self.transition(RunState::Running).await;
+                        self.checkpoint().await;
                         return Ok(());
                     }
-                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(*message),
+                    Some(RuntimeCommand::Steer { message }) => {
+                        self.pending_steers.push(*message);
+                        self.checkpoint().await;
+                    }
+                    Some(RuntimeCommand::SwitchModel { model }) => self.switch_model(&model).await?,
                     Some(RuntimeCommand::Cancel) | None => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
                     Some(_) => {}
                 }
@@ -988,7 +1175,11 @@ impl Worker {
                         self.transition(RunState::Running).await;
                         return Ok(answer);
                     }
-                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(*message),
+                    Some(RuntimeCommand::Steer { message }) => {
+                        self.pending_steers.push(*message);
+                        self.checkpoint().await;
+                    }
+                    Some(RuntimeCommand::SwitchModel { model }) => self.switch_model(&model).await?,
                     Some(RuntimeCommand::Cancel) | None => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
                     Some(_) => {}
                 }
@@ -996,7 +1187,11 @@ impl Worker {
         }
     }
 
-    fn assemble_context(&self, dynamic: &str, _catalog: &[ToolDefinition]) -> Vec<Message> {
+    fn assemble_context(
+        &self,
+        dynamic: &str,
+        catalog: &[ToolDefinition],
+    ) -> Result<Vec<Message>, RuntimeError> {
         let mut messages = vec![Message::system(&self.dependencies.config.identity)];
         if !self.dependencies.config.principles.is_empty() {
             messages.push(Message::system(&self.dependencies.config.principles));
@@ -1010,7 +1205,86 @@ impl Worker {
             messages.push(Message::system(dynamic));
         }
         messages.extend(self.model_window.clone());
-        messages
+        let tool_tokens = catalog
+            .iter()
+            .map(|definition| {
+                definition.function.name.len()
+                    + definition.function.description.len()
+                    + definition.function.parameters.to_string().len()
+            })
+            .sum::<usize>()
+            / 4;
+        let protected_prefix = messages.len().saturating_sub(self.model_window.len());
+        let input_budget = self
+            .dependencies
+            .config
+            .model
+            .max_context_tokens
+            .saturating_sub(
+                self.dependencies
+                    .config
+                    .model
+                    .max_output_tokens
+                    .unwrap_or_default() as usize,
+            )
+            .saturating_sub(tool_tokens);
+        if input_budget < 4 {
+            return Err(runtime_error(
+                ErrorCode::Context,
+                "tool catalog and output reservation exhaust the model context window",
+                false,
+            ));
+        }
+        let messages = fit_messages_to_budget(messages, input_budget, protected_prefix);
+        if messages.iter().map(Message::token_count).sum::<usize>() > input_budget {
+            return Err(runtime_error(
+                ErrorCode::Context,
+                "the newest conversation state cannot fit in the model context window",
+                false,
+            ));
+        }
+        Ok(messages)
+    }
+
+    fn cache_hint(&self, dynamic: &str) -> ModelCacheHint {
+        let stable_prefix_tokens = Message::system(&self.dependencies.config.identity)
+            .token_count()
+            + if self.dependencies.config.principles.is_empty() {
+                0
+            } else {
+                Message::system(&self.dependencies.config.principles).token_count()
+            };
+        ModelCacheHint {
+            stable_prefix_tokens,
+            cacheable_prefix_tokens: stable_prefix_tokens,
+            can_reuse_cache: self.iteration > 0,
+            strategy: if dynamic.is_empty() {
+                ModelCacheStrategy::Full
+            } else {
+                ModelCacheStrategy::Partial
+            },
+            ..ModelCacheHint::default()
+        }
+    }
+
+    async fn switch_model(&mut self, model: &str) -> Result<(), RuntimeError> {
+        let factory = self.dependencies.model_factory.as_ref().ok_or_else(|| {
+            runtime_error(
+                ErrorCode::Configuration,
+                "model switching requires a ModelTransportFactory",
+                false,
+            )
+        })?;
+        let selection = factory.create(model)?;
+        self.dependencies.model = selection.transport;
+        self.dependencies.config.model = selection.settings;
+        self.snapshot.write().await.model_settings = Some(self.dependencies.config.model.clone());
+        self.emit(RuntimeEvent::ModelChanged {
+            model: model.to_owned(),
+        })
+        .await;
+        self.checkpoint().await;
+        Ok(())
     }
 
     async fn compact_if_needed(&mut self) {
@@ -1028,15 +1302,12 @@ impl Worker {
             .filter_map(|message| message.content.as_deref())
             .collect::<Vec<_>>()
             .join("\n");
-        let summary = if summary.len() > 8_000 {
-            summary[..8_000].to_string()
-        } else {
-            summary
-        };
-        self.rolling_summary = Some(match self.rolling_summary.take() {
+        let summary = truncate_string(summary, 8_000);
+        let combined = match self.rolling_summary.take() {
             Some(previous) => format!("{previous}\n{summary}"),
             None => summary,
-        });
+        };
+        self.rolling_summary = Some(truncate_string(combined, 8_000));
         let after: usize = self.model_window.iter().map(Message::token_count).sum();
         self.emit(RuntimeEvent::ContextCompacted {
             summary: self.rolling_summary.clone().unwrap_or_default(),
@@ -1094,10 +1365,13 @@ impl Worker {
             let mut snapshot = self.snapshot.write().await;
             snapshot.state = self.state;
             snapshot.iteration = self.iteration;
+            snapshot.turn_started = self.turn_started;
+            snapshot.model_settings = Some(self.dependencies.config.model.clone());
             snapshot.conversation = self.conversation.clone();
             snapshot.model_window = self.model_window.clone();
             snapshot.rolling_summary = self.rolling_summary.clone();
             snapshot.steering_queue = self.pending_steers.clone();
+            snapshot.approved_tools = self.approved_tools.clone();
             snapshot.context_tokens = context_tokens;
             snapshot.sequence = sequence;
         }
@@ -1170,6 +1444,100 @@ fn scheduling_conflict(left: &ToolSchedulingHint, right: &ToolSchedulingHint) ->
         .iter()
         .any(|key| right.writes.contains(key) || right.reads.contains(key))
         || right.writes.iter().any(|key| left.reads.contains(key))
+}
+
+fn fit_messages_to_budget(
+    mut messages: Vec<Message>,
+    budget: usize,
+    protected_prefix: usize,
+) -> Vec<Message> {
+    if messages.is_empty() || budget < 4 {
+        return Vec::new();
+    }
+    // Preserve every declared context segment and the newest conversation
+    // group. Older conversation groups are the first eviction candidates.
+    while messages.iter().map(Message::token_count).sum::<usize>() > budget
+        && messages.len() > protected_prefix.saturating_add(1)
+    {
+        if !remove_oldest_message_group(&mut messages, protected_prefix) {
+            break;
+        }
+    }
+    if messages.iter().map(Message::token_count).sum::<usize>() > budget {
+        let minimum = messages.len().saturating_mul(4);
+        let content_budget = budget.saturating_sub(minimum);
+        let original_tokens = messages
+            .iter()
+            .map(|message| message.token_count().saturating_sub(4))
+            .collect::<Vec<_>>();
+        let total_original = original_tokens.iter().sum::<usize>().max(1);
+        for (message, original) in messages.iter_mut().zip(original_tokens) {
+            let share = content_budget.saturating_mul(original) / total_original;
+            truncate_message_to_tokens(message, share.saturating_add(4));
+        }
+    }
+    if messages.iter().map(Message::token_count).sum::<usize>() <= budget {
+        return messages;
+    }
+    let message = &mut messages[0];
+    truncate_message_to_tokens(message, budget);
+    messages
+}
+
+fn remove_oldest_message_group(messages: &mut Vec<Message>, start: usize) -> bool {
+    if messages.len() <= start {
+        return false;
+    }
+    let mut end = start + 1;
+    if messages[start].role == Role::Assistant && messages[start].tool_calls.is_some() {
+        while messages
+            .get(end)
+            .is_some_and(|message| message.role == Role::Tool)
+        {
+            end += 1;
+        }
+    } else if messages[start].role == Role::Tool {
+        while messages
+            .get(end)
+            .is_some_and(|message| message.role == Role::Tool)
+        {
+            end += 1;
+        }
+    }
+    if end >= messages.len() {
+        false
+    } else {
+        messages.drain(start..end);
+        true
+    }
+}
+
+fn truncate_message_to_tokens(message: &mut Message, budget: usize) {
+    if let Some(content) = message.content.as_mut() {
+        let maximum_chars = budget.saturating_sub(4).saturating_mul(4);
+        if content.len() > maximum_chars {
+            let boundary = content
+                .char_indices()
+                .map(|(index, _)| index)
+                .take_while(|index| *index <= maximum_chars)
+                .last()
+                .unwrap_or(0);
+            content.truncate(boundary);
+        }
+    }
+}
+
+fn truncate_string(mut value: String, maximum_bytes: usize) -> String {
+    if value.len() > maximum_bytes {
+        let boundary = value
+            .char_indices()
+            .map(|(index, _)| index)
+            .take_while(|index| *index <= maximum_bytes)
+            .last()
+            .unwrap_or(0);
+        value.truncate(boundary);
+    }
+    value
 }
 
 fn runtime_error(code: ErrorCode, message: impl Into<String>, retryable: bool) -> RuntimeError {

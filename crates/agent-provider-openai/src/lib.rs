@@ -8,13 +8,37 @@ use agent_protocol::{
     ModelStreamEvent as StreamEvent, RuntimeError, ToolCall, ToolDefinition,
 };
 use agent_runtime::{ModelStream, ModelTransport};
-use anyhow::{Result, bail};
+use anyhow::Result;
 use async_trait::async_trait;
 use reqwest::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Debug)]
+struct ProviderFailure {
+    code: ErrorCode,
+    message: String,
+    retryable: bool,
+}
+
+impl std::fmt::Display for ProviderFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ProviderFailure {}
+
+fn provider_failure(code: ErrorCode, message: impl Into<String>, retryable: bool) -> anyhow::Error {
+    ProviderFailure {
+        code,
+        message: message.into(),
+        retryable,
+    }
+    .into()
+}
 
 /// Cache hints handed to the client so it can (a) emit cache telemetry for
 /// verification and (b) attach provider-specific cache markers
@@ -458,7 +482,7 @@ impl OpenAIClient {
                     current_client = fallback.as_ref();
                     continue;
                 }
-                bail!("{}", msg);
+                return Err(provider_failure(ErrorCode::ModelTransport, msg, true));
             }
 
             let url = providers::endpoint_for(
@@ -508,8 +532,10 @@ impl OpenAIClient {
                         current_client.circuit_breaker.record_failure();
                         rate_limit_attempts += 1;
                         if rate_limit_attempts >= rate_limit_max_retries {
-                            final_error = Some(anyhow::anyhow!(
-                                "The AI model service is rate-limiting requests right now (HTTP 429). I retried several times but it is still busy — please wait a moment and try again."
+                            final_error = Some(provider_failure(
+                                ErrorCode::ModelTransport,
+                                "The AI model service is rate-limiting requests right now (HTTP 429). I retried several times but it is still busy — please wait a moment and try again.",
+                                true,
                             ));
                             break;
                         }
@@ -537,9 +563,13 @@ impl OpenAIClient {
                         current_client.circuit_breaker.record_failure();
                         network_attempts += 1;
                         if network_attempts >= network_max_retries {
-                            final_error = Some(anyhow::anyhow!(
-                                "The AI model service is temporarily unavailable (it returned a {} error). I retried several times but it is still not responding — this is usually a brief overload on the provider's side, so please try again in a minute.",
-                                r.status()
+                            final_error = Some(provider_failure(
+                                ErrorCode::ModelTransport,
+                                format!(
+                                    "The AI model service is temporarily unavailable (it returned a {} error). I retried several times but it is still not responding — this is usually a brief overload on the provider's side, so please try again in a minute.",
+                                    r.status()
+                                ),
+                                true,
                             ));
                             break;
                         }
@@ -565,10 +595,13 @@ impl OpenAIClient {
                         } else {
                             body_text
                         };
-                        final_error = Some(anyhow::anyhow!(
-                            "The AI model service rejected the request (HTTP {}). This is usually a configuration problem — e.g. an invalid API key, model name, or request parameter. Details: {}",
-                            status,
-                            detail
+                        final_error = Some(provider_failure(
+                            ErrorCode::Configuration,
+                            format!(
+                                "The AI model service rejected the request (HTTP {}). This is usually a configuration problem — e.g. an invalid API key, model name, or request parameter. Details: {}",
+                                status, detail
+                            ),
+                            false,
                         ));
                         break;
                     }
@@ -576,9 +609,13 @@ impl OpenAIClient {
                         current_client.circuit_breaker.record_failure();
                         network_attempts += 1;
                         if network_attempts >= network_max_retries {
-                            final_error = Some(anyhow::anyhow!(
-                                "I couldn't reach the AI model service (a network error occurred: {}). I retried several times without success. Please check your internet connection and the provider's status, then try again.",
-                                e
+                            final_error = Some(provider_failure(
+                                ErrorCode::ModelTransport,
+                                format!(
+                                    "I couldn't reach the AI model service (a network error occurred: {}). I retried several times without success. Please check your internet connection and the provider's status, then try again.",
+                                    e
+                                ),
+                                true,
                             ));
                             break;
                         }
@@ -611,7 +648,11 @@ impl OpenAIClient {
             if let Some(e) = final_error {
                 return Err(e);
             }
-            bail!("Max retries exceeded");
+            return Err(provider_failure(
+                ErrorCode::ModelTransport,
+                "maximum provider retries exceeded",
+                true,
+            ));
         }
     }
 }
@@ -626,11 +667,22 @@ impl OpenAITransport {
     }
 }
 
-fn transport_error(error: impl std::fmt::Display) -> RuntimeError {
+fn transport_error(error: anyhow::Error) -> RuntimeError {
+    if let Some(provider) = error.downcast_ref::<ProviderFailure>() {
+        return RuntimeError {
+            code: provider.code.clone(),
+            message: provider.message.clone(),
+            retryable: provider.retryable,
+            details: Default::default(),
+        };
+    }
+    let message = error.to_string();
+    let retryable = !message.starts_with("invalid provider SSE payload:")
+        && !message.starts_with("API returned non-SSE response:");
     RuntimeError {
         code: ErrorCode::ModelTransport,
-        message: error.to_string(),
-        retryable: true,
+        message,
+        retryable,
         details: Default::default(),
     }
 }
@@ -738,5 +790,25 @@ mod tests {
             apply_request_max_output_tokens(&mut body, mode, Some(2048));
             assert_eq!(body[field], 2048);
         }
+    }
+
+    #[test]
+    fn provider_error_mapping_distinguishes_configuration_parse_and_network_failures() {
+        let configuration = transport_error(provider_failure(
+            ErrorCode::Configuration,
+            "HTTP 401",
+            false,
+        ));
+        assert_eq!(configuration.code, ErrorCode::Configuration);
+        assert!(!configuration.retryable);
+
+        let malformed = transport_error(anyhow::anyhow!(
+            "invalid provider SSE payload: expected value"
+        ));
+        assert_eq!(malformed.code, ErrorCode::ModelTransport);
+        assert!(!malformed.retryable);
+
+        let network = transport_error(anyhow::anyhow!("stream error: connection reset"));
+        assert!(network.retryable);
     }
 }

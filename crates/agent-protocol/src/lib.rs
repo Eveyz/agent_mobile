@@ -95,18 +95,14 @@ impl ReasoningState {
     }
 }
 
-/// Legacy image locator retained during protocol extraction.
-///
-/// Hosts should prefer the opaque URI in `url`. The filesystem-specific
-/// `path` field remains for source compatibility until artifact migration.
+/// Provider-ready image content. The protocol carries only an opaque URL or
+/// data URL; adapters never read a local path.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImageAttachment {
-    pub path: String,
+    pub url: String,
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -127,9 +123,9 @@ pub struct Message {
     pub model: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata: Option<serde_json::Value>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningState>,
-    #[serde(default, skip_serializing)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Vec<ImageAttachment>>,
 }
 
@@ -470,17 +466,6 @@ impl ArtifactRef {
             metadata: BTreeMap::new(),
         }
     }
-
-    /// Temporary bridge for legacy adapters that still return local paths.
-    pub fn from_legacy_path(path: impl AsRef<str>) -> Self {
-        let path = path.as_ref();
-        let locator = if path.starts_with('/') {
-            format!("file://{path}")
-        } else {
-            format!("file:///{path}")
-        };
-        Self::new(locator)
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -493,6 +478,14 @@ pub struct ToolResultRecord {
     pub artifacts: Vec<ArtifactRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// A run-scoped approval is bound to the exact catalog declaration the host
+/// exposed when the user approved it. A changed definition is re-evaluated.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovedTool {
+    pub name: String,
+    pub definition: ToolDefinition,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -518,6 +511,12 @@ pub struct RunSnapshot {
     pub state: RunState,
     #[serde(default)]
     pub iteration: usize,
+    /// True after the checkpointed conversation has been sent to the model
+    /// for this iteration. Resume advances before sending again.
+    #[serde(default)]
+    pub turn_started: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_settings: Option<ModelSettings>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub conversation: Vec<Message>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -534,6 +533,8 @@ pub struct RunSnapshot {
     /// tool call ID so resume never repeats their side effects.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_tool_outcomes: BTreeMap<String, ToolOutcome>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approved_tools: Vec<ApprovedTool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steering_queue: Vec<Message>,
     #[serde(default)]
@@ -609,6 +610,9 @@ pub enum RuntimeCommand {
     Steer {
         message: Box<Message>,
     },
+    SwitchModel {
+        model: String,
+    },
     ResolveApproval {
         prompt_id: PromptId,
         choice: ApprovalChoice,
@@ -636,6 +640,15 @@ pub struct InputRequest {
     pub schema: Option<serde_json::Value>,
 }
 
+/// Serializable event-stream response for bindings. A lagging consumer gets a
+/// recovery snapshot instead of an untyped transport error.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "stream", rename_all = "snake_case")]
+pub enum EventStreamItem {
+    Event { envelope: EventEnvelope },
+    Gap { skipped: u64, snapshot: RunSnapshot },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum RuntimeEvent {
@@ -655,6 +668,12 @@ pub enum RuntimeEvent {
         message_id: String,
         delta: String,
     },
+    ModelCacheUsage {
+        usage: CacheUsage,
+    },
+    ModelChanged {
+        model: String,
+    },
     MessageEnded {
         message_id: String,
         message: Message,
@@ -664,7 +683,7 @@ pub enum RuntimeEvent {
     },
     ToolProgress {
         call_id: String,
-        progress: serde_json::Value,
+        progress: ToolProgress,
     },
     ToolEnded {
         call_id: String,
@@ -712,11 +731,13 @@ impl RuntimeEvent {
         match self {
             Self::ModelTextDelta { .. }
             | Self::ModelReasoningDelta { .. }
+            | Self::ModelCacheUsage { .. }
             | Self::ToolProgress { .. }
             | Self::TurnStarted { .. }
             | Self::ToolStarted { .. } => EventDurability::Transient,
             Self::RunStarted
             | Self::StateChanged { .. }
+            | Self::ModelChanged { .. }
             | Self::MessageEnded { .. }
             | Self::ToolEnded { .. }
             | Self::ApprovalRequired { .. }

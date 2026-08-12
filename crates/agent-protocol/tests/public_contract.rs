@@ -1,8 +1,8 @@
 use agent_protocol::{
-    ApprovalChoice, ArtifactRef, ErrorCode, EventDurability, EventEnvelope, FunctionCall, Message,
-    ModelCacheHint, ModelCacheStrategy, ModelRequest, ModelSettings, ModelStreamEvent, RunState,
-    RuntimeCommand, RuntimeError, RuntimeEvent, ToolCall, ToolDefinition, ToolExecutionMode,
-    ToolResultRecord,
+    ApprovalChoice, ArtifactRef, ErrorCode, EventDurability, EventEnvelope, EventStreamItem,
+    FunctionCall, ImageAttachment, Message, ModelCacheHint, ModelCacheStrategy, ModelRequest,
+    ModelSettings, ModelStreamEvent, ReasoningState, RunSnapshot, RunState, RuntimeCommand,
+    RuntimeError, RuntimeEvent, ToolCall, ToolDefinition, ToolExecutionMode, ToolResultRecord,
 };
 
 fn assert_serializable<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
@@ -25,6 +25,34 @@ fn public_protocol_types_are_serializable() {
     assert_serializable::<RunState>();
     assert_serializable::<RuntimeError>();
     assert_serializable::<ArtifactRef>();
+    assert_serializable::<RunSnapshot>();
+    assert_serializable::<EventStreamItem>();
+}
+
+#[test]
+fn snapshot_round_trip_preserves_reasoning_and_opaque_images() {
+    let message = Message::assistant("result")
+        .with_reasoning(ReasoningState {
+            text: Some("thinking".into()),
+            encrypted_content: Some("opaque".into()),
+            signature: Some("signature".into()),
+            summary: Some("summary".into()),
+        })
+        .with_images(vec![ImageAttachment {
+            url: "https://objects.example/image.png".into(),
+            mime_type: "image/png".into(),
+            sha256: Some("hash".into()),
+        }]);
+    let snapshot = RunSnapshot {
+        conversation: vec![message.clone()],
+        model_window: vec![message],
+        ..RunSnapshot::default()
+    };
+
+    let encoded = serde_json::to_vec(&snapshot).unwrap();
+    assert!(!String::from_utf8_lossy(&encoded).contains("/Users/"));
+    let decoded: RunSnapshot = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(decoded, snapshot);
 }
 
 #[test]

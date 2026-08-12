@@ -10,7 +10,6 @@ agent-protocol = { path = "../agent-protocol" }
 agent-runtime = { path = "../agent-runtime" }
 anyhow = "1"
 async-trait = "0.1"
-base64 = "0.22"
 futures = "0.3"
 parking_lot = "0.12"
 rand = "0.8"
