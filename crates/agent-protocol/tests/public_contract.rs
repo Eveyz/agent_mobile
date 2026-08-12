@@ -1,5 +1,5 @@
 use agent_protocol::{
-    ApprovalChoice, ErrorCode, EventDurability, EventEnvelope, FunctionCall, Message,
+    ApprovalChoice, ArtifactRef, ErrorCode, EventDurability, EventEnvelope, FunctionCall, Message,
     ModelStreamEvent, RunState, RuntimeCommand, RuntimeError, RuntimeEvent, ToolCall,
     ToolDefinition, ToolExecutionMode, ToolResultRecord,
 };
@@ -19,6 +19,22 @@ fn public_protocol_types_are_serializable() {
     assert_serializable::<EventEnvelope>();
     assert_serializable::<RunState>();
     assert_serializable::<RuntimeError>();
+    assert_serializable::<ArtifactRef>();
+}
+
+#[test]
+fn artifact_locator_is_opaque_and_carries_integrity_metadata() {
+    let artifact = ArtifactRef {
+        locator: "supabase://artifacts/object-42".into(),
+        mime_type: Some("application/json".into()),
+        size_bytes: Some(128),
+        sha256: Some("abc123".into()),
+        metadata: Default::default(),
+    };
+
+    let value = serde_json::to_value(artifact).unwrap();
+    assert_eq!(value["locator"], "supabase://artifacts/object-42");
+    assert!(value.get("path").is_none());
 }
 
 #[test]

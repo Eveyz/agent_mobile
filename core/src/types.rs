@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub use agent_protocol::{
-    CacheUsage, FunctionCall, FunctionSchema, ImageAttachment, Message, MessageDelta,
+    ArtifactRef, CacheUsage, FunctionCall, FunctionSchema, ImageAttachment, Message, MessageDelta,
     ModelStreamEvent, ReasoningState, Role, ToolCall, ToolDefinition, ToolExecutionMode,
     ToolResultRecord,
 };
@@ -263,6 +263,7 @@ mod tests {
             tool_name: "read_file".to_string(),
             result: "content".to_string(),
             is_error: false,
+            artifacts: vec![],
         };
         assert_eq!(record.tool_name, "read_file");
         assert!(!record.is_error);
@@ -304,6 +305,7 @@ mod tests {
             tool_name: "shell".to_string(),
             result: "ok".to_string(),
             is_error: false,
+            artifacts: vec![],
         }];
         let event = AgentEvent::TurnEnd {
             turn_index: 2,

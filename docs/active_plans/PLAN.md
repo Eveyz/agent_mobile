@@ -27,7 +27,7 @@ artifact storage, provider configuration, or device-specific tools.
 - [x] Extract serializable protocol data with legacy re-exports.
 - [x] Add the stable runtime command/event/state protocol.
 - [x] Introduce typed public errors.
-- [ ] Introduce opaque `ArtifactRef`.
+- [x] Introduce opaque `ArtifactRef`.
 
 ## Required checks
 

@@ -310,11 +310,50 @@ pub enum MessageDelta {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArtifactRef {
+    /// Opaque host-defined locator. The runtime must not parse or dereference it.
+    pub locator: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+impl ArtifactRef {
+    pub fn new(locator: impl Into<String>) -> Self {
+        Self {
+            locator: locator.into(),
+            mime_type: None,
+            size_bytes: None,
+            sha256: None,
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    /// Temporary bridge for legacy adapters that still return local paths.
+    pub fn from_legacy_path(path: impl AsRef<str>) -> Self {
+        let path = path.as_ref();
+        let locator = if path.starts_with('/') {
+            format!("file://{path}")
+        } else {
+            format!("file:///{path}")
+        };
+        Self::new(locator)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ToolResultRecord {
     pub tool_call_id: String,
     pub tool_name: String,
     pub result: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<ArtifactRef>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
