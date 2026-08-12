@@ -2,11 +2,16 @@ pub mod providers;
 pub mod resilience;
 pub mod streaming;
 
-use crate::client::resilience::{CircuitBreaker, CircuitBreakerConfig, calculate_backoff};
-use crate::config::{ApiMode, ModelConfig, RuntimeOverrides};
-use crate::types::{Message, StreamEvent, ToolDefinition};
+use crate::resilience::{CircuitBreaker, CircuitBreakerConfig, calculate_backoff};
+use agent_protocol::{
+    ErrorCode, Message, ModelCacheHint, ModelCacheStrategy, ModelRequest,
+    ModelStreamEvent as StreamEvent, RuntimeError, ToolCall, ToolDefinition,
+};
+use agent_runtime::{ModelStream, ModelTransport};
 use anyhow::{Result, bail};
+use async_trait::async_trait;
 use reqwest::Response;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,10 +35,98 @@ pub struct ClientCacheHint {
     pub expected_cold_miss: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiMode {
+    #[default]
+    ChatCompletions,
+    Responses,
+    AnthropicMessages,
+}
+
+impl ApiMode {
+    pub fn infer(base_url: &str, model_id: &str) -> Self {
+        let url = base_url.to_lowercase();
+        let model = model_id.to_lowercase();
+        if url.contains("anthropic.com")
+            || url.contains("api.anthropic")
+            || model.contains("claude")
+        {
+            Self::AnthropicMessages
+        } else if url.contains("/responses")
+            || model.starts_with("o1")
+            || model.starts_with("o3")
+            || model.starts_with("o4")
+            || model.contains("codex")
+        {
+            Self::Responses
+        } else {
+            Self::ChatCompletions
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct OpenAIClientConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model_id: String,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub request_timeout_secs: u64,
+    pub reasoning_effort: Option<String>,
+    pub thinking_enabled: bool,
+    pub supports_images: bool,
+    pub api_mode: ApiMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenAIEnvironment {
+    pub api_key: String,
+    pub base_url: String,
+    pub model_id: String,
+}
+
+impl OpenAIEnvironment {
+    pub fn from_env() -> Result<Self> {
+        let api_key = std::env::var("OPENAI_API_KEY")
+            .map_err(|_| anyhow::anyhow!("OPENAI_API_KEY environment variable not set"))?;
+        Ok(Self {
+            api_key,
+            base_url: std::env::var("OPENAI_BASE_URL")
+                .unwrap_or_else(|_| "https://api.openai.com/v1".to_string()),
+            model_id: std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string()),
+        })
+    }
+}
+
+impl std::fmt::Debug for OpenAIClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAIClientConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("model_id", &self.model_id)
+            .field("temperature", &self.temperature)
+            .field("max_tokens", &self.max_tokens)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("thinking_enabled", &self.thinking_enabled)
+            .field("supports_images", &self.supports_images)
+            .field("api_mode", &self.api_mode)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RuntimeOverrides {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+}
+
 pub struct OpenAIClient {
     http: reqwest::Client,
-    pub(crate) model: ModelConfig,
-    pub(crate) overrides: RuntimeOverrides,
+    model: OpenAIClientConfig,
+    overrides: RuntimeOverrides,
     circuit_breaker: Arc<CircuitBreaker>,
     fallback_client: Option<Box<OpenAIClient>>,
 }
@@ -54,16 +147,12 @@ fn apply_request_max_output_tokens(
 }
 
 impl OpenAIClient {
-    pub fn new(model: ModelConfig) -> Self {
+    pub fn new(model: OpenAIClientConfig) -> Self {
         Self::with_fallback(model, None)
     }
 
-    pub fn with_fallback(mut model: ModelConfig, fallback: Option<OpenAIClient>) -> Self {
-        // Resolve `${VAR}` env-var references at the point of use. This keeps the
-        // on-disk Config holding the `${VAR}` reference (so save()/get_config
-        // never leak the plaintext secret) while the running client still gets
-        // the real key for bearer_auth.
-        model.api_key = crate::config::resolve_env_value(&model.api_key);
+    pub fn with_fallback(mut model: OpenAIClientConfig, fallback: Option<OpenAIClient>) -> Self {
+        model.api_key = resolve_env_reference(&model.api_key);
         let http = Self::build_http_client(model.request_timeout_secs);
         Self {
             http,
@@ -78,10 +167,9 @@ impl OpenAIClient {
     }
 
     /// Reconfigure model without destroying the HTTP connection pool.
-    pub fn switch_model(&mut self, mut model: ModelConfig) {
-        // Resolve `${VAR}` references here too (mirrors with_fallback) so a
-        // model switched at runtime from an on-disk Config still gets the real key.
-        model.api_key = crate::config::resolve_env_value(&model.api_key);
+    pub fn switch_model(&mut self, model: OpenAIClientConfig) {
+        let mut model = model;
+        model.api_key = resolve_env_reference(&model.api_key);
         let new_timeout = Duration::from_secs(model.request_timeout_secs);
         let old_timeout = Duration::from_secs(self.model.request_timeout_secs);
         // Rebuild client only if timeout changed (affects connection pool settings)
@@ -89,6 +177,10 @@ impl OpenAIClient {
             self.http = Self::build_http_client(model.request_timeout_secs);
         }
         self.model = model;
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model.model_id
     }
 
     fn build_http_client(timeout_secs: u64) -> reqwest::Client {
@@ -122,7 +214,7 @@ impl OpenAIClient {
         cache_hint: Option<ClientCacheHint>,
         required_tool: Option<&str>,
     ) -> Value {
-        let api_mode = self.model.resolved_api_mode();
+        let api_mode = self.model.api_mode;
         let temperature = self.overrides.temperature.or(self.model.temperature);
         let max_tokens = self.overrides.max_tokens.or(self.model.max_tokens);
 
@@ -136,7 +228,7 @@ impl OpenAIClient {
             max_tokens,
             self.model.thinking_enabled,
             self.model.reasoning_effort.as_deref(),
-            self.model.supports_images(),
+            self.model.supports_images,
         );
         providers::apply_required_tool_choice(&mut body, api_mode, required_tool);
 
@@ -234,7 +326,7 @@ impl OpenAIClient {
         &self,
         messages: &[Message],
         tools: &[ToolDefinition],
-    ) -> Result<(String, Vec<crate::types::ToolCall>)> {
+    ) -> Result<(String, Vec<ToolCall>)> {
         self.chat_completion_with_hint(messages, tools, None).await
     }
 
@@ -246,7 +338,7 @@ impl OpenAIClient {
         messages: &[Message],
         tools: &[ToolDefinition],
         cache_hint: Option<ClientCacheHint>,
-    ) -> Result<(String, Vec<crate::types::ToolCall>)> {
+    ) -> Result<(String, Vec<ToolCall>)> {
         let body = self.build_request_body(messages, tools, false, cache_hint, None);
         let resp = self.send_with_retry(&body).await?;
         let data: Value = resp.json().await?;
@@ -258,7 +350,7 @@ impl OpenAIClient {
         let message = &choice["message"];
         let content = message["content"].as_str().unwrap_or("").to_string();
 
-        let mut tool_calls: Vec<crate::types::ToolCall> = if message["tool_calls"].is_array() {
+        let mut tool_calls: Vec<ToolCall> = if message["tool_calls"].is_array() {
             serde_json::from_value(message["tool_calls"].clone())?
         } else {
             vec![]
@@ -322,11 +414,7 @@ impl OpenAIClient {
     ) -> Result<impl futures::Stream<Item = Result<StreamEvent>> + use<>> {
         let request_t0 = std::time::Instant::now();
         let mut body = self.build_request_body(messages, tools, true, cache_hint, required_tool);
-        apply_request_max_output_tokens(
-            &mut body,
-            self.model.resolved_api_mode(),
-            max_output_tokens,
-        );
+        apply_request_max_output_tokens(&mut body, self.model.api_mode, max_output_tokens);
         let request_build_ms = request_t0.elapsed().as_millis() as u64;
         let network_t0 = std::time::Instant::now();
         let resp = self.send_with_retry(&body).await?;
@@ -374,7 +462,7 @@ impl OpenAIClient {
             }
 
             let url = providers::endpoint_for(
-                current_client.model.resolved_api_mode(),
+                current_client.model.api_mode,
                 &current_client.model.base_url,
             );
             let base_delay = Duration::from_millis(500);
@@ -401,7 +489,7 @@ impl OpenAIClient {
                 let mut req = current_client.http.post(&url).json(body);
 
                 // Anthropic Messages uses x-api-key + version header, not Bearer.
-                if current_client.model.resolved_api_mode() == ApiMode::AnthropicMessages {
+                if current_client.model.api_mode == ApiMode::AnthropicMessages {
                     req = req
                         .header("x-api-key", &current_client.model.api_key)
                         .header("anthropic-version", "2023-06-01");
@@ -528,6 +616,84 @@ impl OpenAIClient {
     }
 }
 
+pub struct OpenAITransport {
+    client: OpenAIClient,
+}
+
+impl OpenAITransport {
+    pub fn new(client: OpenAIClient) -> Self {
+        Self { client }
+    }
+}
+
+fn transport_error(error: impl std::fmt::Display) -> RuntimeError {
+    RuntimeError {
+        code: ErrorCode::ModelTransport,
+        message: error.to_string(),
+        retryable: true,
+        details: Default::default(),
+    }
+}
+
+pub fn client_cache_hint(hint: ModelCacheHint) -> ClientCacheHint {
+    ClientCacheHint {
+        stable_prefix_tokens: hint.stable_prefix_tokens,
+        can_reuse_cache: hint.can_reuse_cache,
+        strategy: match hint.strategy {
+            ModelCacheStrategy::Full => "full",
+            ModelCacheStrategy::Partial => "partial",
+            ModelCacheStrategy::None => "none",
+        },
+        cacheable_prefix_tokens: hint.cacheable_prefix_tokens,
+        last_turn_elapsed_ms: hint.last_turn_elapsed_ms,
+        expected_cold_miss: hint.expected_cold_miss,
+    }
+}
+
+#[async_trait]
+impl ModelTransport for OpenAITransport {
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancellation: tokio_util::sync::CancellationToken,
+    ) -> Result<ModelStream, RuntimeError> {
+        let stream = tokio::select! {
+            _ = cancellation.cancelled() => return Err(RuntimeError {
+                code: ErrorCode::Cancelled,
+                message: "model request cancelled".into(),
+                retryable: false,
+                details: Default::default(),
+            }),
+            result = self.client.chat_completion_stream_for_request(
+                &request.messages,
+                &request.tools,
+                request.cache_hint.map(client_cache_hint),
+                request.required_tool.as_deref(),
+                request.max_output_tokens,
+            ) => result.map_err(transport_error)?,
+        };
+
+        use futures::StreamExt;
+        Ok(Box::pin(
+            stream
+                .map(|event| event.map_err(transport_error))
+                .take_until(cancellation.cancelled_owned()),
+        ))
+    }
+}
+
+pub fn resolve_env_reference(value: &str) -> String {
+    let trimmed = value.trim();
+    if let Some(name) = trimmed
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    {
+        std::env::var(name).unwrap_or_else(|_| value.to_owned())
+    } else {
+        value.to_owned()
+    }
+}
+
 trait OptionExt<T> {
     fn bail_if_none(self, msg: &str) -> Result<T>;
 }
@@ -541,6 +707,25 @@ impl<T> OptionExt<T> for Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_debug_redacts_api_key() {
+        let config = OpenAIClientConfig {
+            base_url: "https://example.invalid/v1".into(),
+            api_key: "super-secret".into(),
+            model_id: "model".into(),
+            temperature: None,
+            max_tokens: None,
+            request_timeout_secs: 10,
+            reasoning_effort: None,
+            thinking_enabled: false,
+            supports_images: false,
+            api_mode: ApiMode::ChatCompletions,
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("super-secret"));
+        assert!(debug.contains("[REDACTED]"));
+    }
 
     #[test]
     fn request_token_override_uses_each_provider_wire_field() {

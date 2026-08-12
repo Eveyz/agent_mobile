@@ -230,7 +230,9 @@ impl Subagent {
             }
             .render();
         }
-        let client = OpenAIClient::new(model_config.clone());
+        let client = OpenAIClient::new(crate::model_transport::provider_config(
+            model_config.clone(),
+        ));
         let context = Context::new(&config.system_prompt, config.max_context_tokens);
 
         // Inherit the parent's permission posture (mode, sandbox paths,
@@ -412,7 +414,7 @@ impl Subagent {
         self.inject_memory(task);
 
         self.context
-            .add(Message::user_with_model(task, &self.client.model.model_id));
+            .add(Message::user_with_model(task, self.client.model_id()));
         self.checkpoint_transcript(None);
 
         // Emit SubagentStart
@@ -770,7 +772,7 @@ impl Subagent {
         Vec<ToolCall>,
         String,
     )> {
-        use crate::client::streaming::{TokenAccumulator, ToolCallAccumulator};
+        use crate::runtime::stream_accumulator::{TokenAccumulator, ToolCallAccumulator};
         use futures::StreamExt;
 
         let mut text_buffer = String::new();

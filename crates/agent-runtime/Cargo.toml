@@ -1,0 +1,15 @@
+[package]
+name = "agent-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Provider-neutral interfaces for an embeddable agent runtime"
+license = "MIT"
+
+[dependencies]
+agent-protocol = { path = "../agent-protocol" }
+async-trait = "0.1"
+futures = "0.3"
+tokio-util = "0.7.18"
+
+[lints.rust]
+unsafe_code = "forbid"

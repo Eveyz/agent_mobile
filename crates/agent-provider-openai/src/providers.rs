@@ -4,10 +4,32 @@
 //! - OpenAI Responses: `reasoning` items with `encrypted_content` (Phase 2)
 //! - Anthropic Messages: `thinking` blocks with `signature` (Phase 2)
 
-use crate::config::ApiMode;
-use crate::types::{ImageAttachment, Message, ReasoningState, Role, ToolDefinition};
+use crate::ApiMode;
+use agent_protocol::{ImageAttachment, Message, ReasoningState, Role, ToolDefinition};
 use base64::Engine;
 use serde_json::{Value, json};
+
+fn strip_thinking_in_content(content: &str) -> String {
+    if !content.contains("<think>") {
+        return content.to_string();
+    }
+    let mut visible = String::with_capacity(content.len());
+    let mut remaining = content;
+    while let Some(start) = remaining.find("<think>") {
+        visible.push_str(&remaining[..start]);
+        remaining = &remaining[start + "<think>".len()..];
+        if let Some(end) = remaining.find("</think>") {
+            remaining = &remaining[end + "</think>".len()..];
+            if remaining.starts_with('\n') {
+                remaining = &remaining[1..];
+            }
+        } else {
+            break;
+        }
+    }
+    visible.push_str(remaining);
+    visible
+}
 
 /// Build the JSON body for the resolved API mode.
 pub fn build_provider_body(
@@ -369,7 +391,7 @@ fn build_responses_body(
                     }
                 }
                 if let Some(content) = msg.content.as_deref() {
-                    let visible = crate::hygiene::strip_thinking_in_content(content);
+                    let visible = strip_thinking_in_content(content);
                     if !visible.is_empty() {
                         input.push(json!({
                             "type": "message",
@@ -480,7 +502,7 @@ fn build_anthropic_messages_body(
                     }
                 }
                 if let Some(content) = msg.content.as_deref() {
-                    let visible = crate::hygiene::strip_thinking_in_content(content);
+                    let visible = strip_thinking_in_content(content);
                     if !visible.is_empty() {
                         blocks.push(json!({
                             "type": "text",
@@ -577,7 +599,7 @@ pub fn attach_reasoning_from_response(msg: &mut Message, reasoning: ReasoningSta
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{FunctionCall, ToolCall};
+    use agent_protocol::{FunctionCall, ToolCall};
 
     #[test]
     fn responses_body_round_trips_encrypted_blob() {
@@ -732,11 +754,9 @@ mod tests {
     #[test]
     fn chat_completions_keeps_stream_retry_thinking_in_assistant_content() {
         let mut messages = vec![Message::user("do it")];
-        crate::hygiene::inject_stream_retry_hint(
-            &mut messages,
-            "partial reasoning sentinel",
-            "partial answer",
-        );
+        messages.push(Message::assistant(
+            "<think>partial reasoning sentinel</think>partial answer",
+        ));
 
         let body = build_chat_completions_body(
             "chat-model",
@@ -750,6 +770,12 @@ mod tests {
         let serialized = serde_json::to_string(&body["messages"]).unwrap();
         assert!(serialized.contains("<think>partial reasoning sentinel</think>"));
         assert!(serialized.contains("partial answer"));
+    }
+
+    #[test]
+    fn thinking_cleanup_preserves_legacy_newline_behavior() {
+        assert_eq!(strip_thinking_in_content("a<think>x</think>\nb"), "ab");
+        assert_eq!(strip_thinking_in_content("  visible  "), "  visible  ");
     }
 
     #[test]

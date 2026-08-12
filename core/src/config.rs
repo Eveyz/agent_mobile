@@ -3,41 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ApiMode {
-    /// OpenAI-compatible Chat Completions (`/chat/completions`). Default / DeepSeek.
-    #[default]
-    ChatCompletions,
-    /// OpenAI Responses API (`/responses`) with encrypted reasoning round-trip.
-    Responses,
-    /// Anthropic Messages API with thinking + signature round-trip.
-    AnthropicMessages,
-}
-
-impl ApiMode {
-    /// Infer API mode from base URL / model id when not explicitly configured.
-    pub fn infer(base_url: &str, model_id: &str) -> Self {
-        let url = base_url.to_lowercase();
-        let model = model_id.to_lowercase();
-        if url.contains("anthropic.com")
-            || url.contains("api.anthropic")
-            || model.contains("claude")
-        {
-            return Self::AnthropicMessages;
-        }
-        // Explicit opt-in via model id prefix or responses-style endpoints.
-        if url.contains("/responses")
-            || model.starts_with("o1")
-            || model.starts_with("o3")
-            || model.starts_with("o4")
-            || model.contains("codex")
-        {
-            return Self::Responses;
-        }
-        Self::ChatCompletions
-    }
-}
+pub use agent_provider_openai::ApiMode;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderModelEntry {
@@ -417,18 +383,18 @@ impl Config {
         // here anymore. Resolving it into the in-memory Config would leak the
         // plaintext secret back to disk via save() / to the UI via get_config.
         // Instead, resolution happens at the HTTP-client construction site
-        // (OpenAIClient::with_fallback), so the on-disk config keeps the
+        // (the provider adapter), so the on-disk config keeps the
         // `${VAR}` reference and never materializes the secret in Config state.
 
         Ok(config)
     }
 
     pub fn from_env() -> Result<Self> {
-        let api_key = std::env::var("OPENAI_API_KEY")
-            .context("OPENAI_API_KEY environment variable not set. Set it or provide a valid config.toml file.")?;
-        let base_url = std::env::var("OPENAI_BASE_URL")
-            .unwrap_or_else(|_| "https://api.openai.com/v1".to_string());
-        let model_id = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
+        let environment = agent_provider_openai::OpenAIEnvironment::from_env()
+            .context("OpenAI environment configuration is unavailable")?;
+        let api_key = environment.api_key;
+        let base_url = environment.base_url;
+        let model_id = environment.model_id;
 
         let mut providers = HashMap::new();
         let mut provider_models = HashMap::new();
@@ -672,23 +638,6 @@ impl Config {
         std::fs::write(path, toml_str)
             .with_context(|| format!("failed to write config to {path}"))?;
         Ok(())
-    }
-}
-
-/// Resolve a config value that may reference an env var via `${VAR}` syntax.
-/// If the value is `"${VAR}"`, returns the env var; otherwise returns the raw
-/// value unchanged. Used for secrets (`api_key`) at the point of use (HTTP
-/// client construction) so the on-disk Config keeps the `${VAR}` reference and
-/// the plaintext secret never materializes in Config state.
-pub fn resolve_env_value(raw: &str) -> String {
-    if raw.starts_with("${") && raw.ends_with('}') {
-        let var_name = &raw[2..raw.len() - 1];
-        std::env::var(var_name).unwrap_or_else(|_| {
-            tracing::warn!(var_name, "env var not found, using raw value");
-            raw.to_string()
-        })
-    } else {
-        raw.to_string()
     }
 }
 
@@ -1058,26 +1007,6 @@ claude = { model_id = "claude-3" }
     }
 
     #[test]
-    fn test_resolve_env_value() {
-        unsafe { std::env::set_var("TEST_API_KEY", "secret123") };
-        let result = resolve_env_value("${TEST_API_KEY}");
-        assert_eq!(result, "secret123");
-        unsafe { std::env::remove_var("TEST_API_KEY") };
-    }
-
-    #[test]
-    fn test_resolve_env_value_fallback() {
-        let result = resolve_env_value("${NONEXISTENT_VAR_XYZ}");
-        assert_eq!(result, "${NONEXISTENT_VAR_XYZ}");
-    }
-
-    #[test]
-    fn test_resolve_plain_value() {
-        let result = resolve_env_value("sk-plaintext");
-        assert_eq!(result, "sk-plaintext");
-    }
-
-    #[test]
     fn test_env_var_in_api_key() {
         unsafe { std::env::set_var("MY_KEY", "from-env") };
         let path = write_temp_config(
@@ -1099,8 +1028,11 @@ gpt = { model_id = "gpt-4o" }
         // doing so would leak the plaintext secret back via save()/get_config.
         // The on-disk reference is preserved verbatim.
         assert_eq!(model.api_key, "${MY_KEY}");
-        // Resolution happens at the point of use (HTTP client construction).
-        assert_eq!(resolve_env_value(&model.api_key), "from-env");
+        // Resolution happens in the provider adapter, outside core config.
+        assert_eq!(
+            agent_provider_openai::resolve_env_reference(&model.api_key),
+            "from-env"
+        );
         unsafe { std::env::remove_var("MY_KEY") };
     }
 

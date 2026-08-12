@@ -30,8 +30,11 @@ artifact storage, provider configuration, or device-specific tools.
 - [x] Introduce opaque `ArtifactRef`.
 - [x] Define `ModelTransport` and route Run streaming, compaction, retry, and
   model switching through the injected seam via a legacy adapter.
-- [ ] Extract provider HTTP and SSE implementations into
+- [x] Extract provider HTTP and SSE implementations into
   `agent-provider-openai`.
+- [x] Move API-key environment resolution to the provider adapter; runtime
+  requests and settings remain typed values.
+- [ ] Define `ToolHost` and route runtime tool catalog/invocation through it.
 
 ## Required checks
 

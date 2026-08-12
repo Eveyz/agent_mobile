@@ -10,6 +10,8 @@ embeddings = ["dep:fastembed"]
 
 [dependencies]
 agent-protocol = { path = "../crates/agent-protocol" }
+agent-runtime = { path = "../crates/agent-runtime" }
+agent-provider-openai = { path = "../crates/agent-provider-openai" }
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"

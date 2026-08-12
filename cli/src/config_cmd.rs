@@ -1,9 +1,7 @@
 //! `ageverse config show|validate` subcommands.
 
 use crate::bootstrap::resolve_config_path;
-use agent_core::{
-    Config, Message, ModelConfig, client::OpenAIClient, default_config_path, resolve_env_value,
-};
+use agent_core::{Config, Message, ModelConfig, client::OpenAIClient, default_config_path};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -125,7 +123,7 @@ async fn probe_default_model(cfg: &Config) -> anyhow::Result<()> {
         cfg.default_model, model.model_id, model.base_url
     );
 
-    let resolved = resolve_env_value(&model.api_key);
+    let resolved = agent_provider_openai::resolve_env_reference(&model.api_key);
     if resolved.is_empty() || resolved.starts_with("${") {
         anyhow::bail!(
             "api_key for '{}' is empty or unresolved env ref '{}'",
@@ -142,7 +140,7 @@ async fn probe_default_model(cfg: &Config) -> anyhow::Result<()> {
     // Avoid long provider timeouts during CLI validate.
     probe_model.request_timeout_secs = 20;
 
-    let client = OpenAIClient::new(probe_model);
+    let client = OpenAIClient::new(agent_core::model_transport::provider_config(probe_model));
     // Tiny completion — validates base_url + key without needing /models.
     tokio::time::timeout(
         Duration::from_secs(25),

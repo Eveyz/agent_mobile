@@ -1,0 +1,17 @@
+#[test]
+fn runtime_source_has_no_platform_or_provider_access() {
+    let source = include_str!("../src/lib.rs");
+    let forbidden = [
+        concat!("req", "west"),
+        concat!("std", "::fs"),
+        concat!("std", "::process"),
+        concat!("tokio", "::process"),
+        concat!("std", "::env"),
+        concat!("supa", "base"),
+        concat!("tau", "ri"),
+        concat!("flut", "ter"),
+    ];
+    for needle in forbidden {
+        assert!(!source.contains(needle), "runtime contains {needle}");
+    }
+}

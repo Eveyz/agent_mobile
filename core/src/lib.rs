@@ -38,7 +38,7 @@ pub mod worktree;
 pub use agent_protocol::{ModelCacheHint, ModelCacheStrategy, ModelRequest, ModelSettings};
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,
-    default_config_path, default_scaffold_config, load_or_init_default, resolve_env_value,
+    default_config_path, default_scaffold_config, load_or_init_default,
 };
 pub use context::{
     CacheHint, Context, ContextEngine, ContextSegment, ContextSegmentUsage, ContextUsageSnapshot,

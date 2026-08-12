@@ -1,6 +1,8 @@
 [workspace]
 members = [
     "crates/agent-protocol",
+    "crates/agent-runtime",
+    "crates/agent-provider-openai",
     "core",
     "cli",
     "gateway",

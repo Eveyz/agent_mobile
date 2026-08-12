@@ -44,6 +44,7 @@ pub mod platform_shell;
 pub mod run;
 pub mod state;
 pub mod steering;
+pub(crate) mod stream_accumulator;
 pub mod supervisor;
 pub mod tool_orchestrator;
 pub mod tool_scheduler;

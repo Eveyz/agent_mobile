@@ -5,9 +5,9 @@ use futures::StreamExt;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::client::streaming::{TokenAccumulator, ToolCallAccumulator};
 use crate::runtime::event::{Envelope, RunEvent};
 use crate::runtime::guard::EventGuard;
+use crate::runtime::stream_accumulator::{TokenAccumulator, ToolCallAccumulator};
 use crate::runtime::tool_orchestrator::ToolOrchestrator;
 use crate::types::{CacheUsage, Message, MessageDelta, ReasoningState, StreamEvent, ToolCall};
 use agent_protocol::{ModelCacheHint, ModelCacheStrategy, ModelRequest};

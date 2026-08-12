@@ -151,7 +151,9 @@ async fn model_transport_observes_pre_cancelled_requests() {
     let cancellation = CancellationToken::new();
     cancellation.cancel();
     let result = agent_core::LegacyOpenAITransport::new(agent_core::client::OpenAIClient::new(
-        runtime_config().get_model("test/default").unwrap().clone(),
+        agent_core::model_transport::provider_config(
+            runtime_config().get_model("test/default").unwrap().clone(),
+        ),
     ))
     .stream(
         ModelRequest {

@@ -209,7 +209,9 @@ impl Brain {
         let model_config = config.get_model(model_key)?;
         let memory = memory.clone()?;
 
-        let client = OpenAIClient::new(model_config.clone());
+        let client = OpenAIClient::new(crate::model_transport::provider_config(
+            model_config.clone(),
+        ));
         let trigger_count = reflection.trigger_message_count;
 
         tracing::info!(
@@ -397,7 +399,9 @@ impl Brain {
             .get_model(name)
             .with_context(|| format!("model '{name}' not found in config"))?
             .clone();
-        Ok(OpenAIClient::new(model_config))
+        Ok(OpenAIClient::new(crate::model_transport::provider_config(
+            model_config,
+        )))
     }
 
     /// Build a per-Run ToolRegistry cloned from the base registry, filtered by mode.
