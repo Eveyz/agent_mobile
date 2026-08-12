@@ -24,6 +24,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::context::ContextUsageSnapshot;
 use crate::mode::AgentMode;
+use crate::model_transport::{
+    LegacyOpenAITransportFactory, ModelTransportFactory, ModelTransportSelection,
+};
 use crate::permission::ApprovalChoice;
 use crate::reflector::Reflector;
 use crate::runtime::approval::ApprovalResolver;
@@ -145,6 +148,8 @@ impl RunHandle {
 /// The RunManager — owns the Brain and tracks all active Runs.
 pub struct RunManager {
     brain: Arc<Brain>,
+    model_transport_factory: Arc<dyn ModelTransportFactory>,
+    uses_legacy_model_transport_factory: bool,
     runs: Mutex<HashMap<RunId, RunHandle>>,
     /// Optional session store. When set, create_run allocates a canonical
     /// prompt row and terminal events persist the transcript against it.
@@ -154,11 +159,22 @@ pub struct RunManager {
 impl RunManager {
     /// Create a RunManager from a loaded Config.
     pub fn new(brain: Brain) -> Self {
+        let model_transport_factory =
+            Arc::new(LegacyOpenAITransportFactory::new(brain.config.clone()));
         Self {
             brain: Arc::new(brain),
+            model_transport_factory,
+            uses_legacy_model_transport_factory: true,
             runs: Mutex::new(HashMap::new()),
             session_manager: None,
         }
+    }
+
+    /// Replace provider construction with a host-supplied transport factory.
+    pub fn with_model_transport_factory(mut self, factory: Arc<dyn ModelTransportFactory>) -> Self {
+        self.model_transport_factory = factory;
+        self.uses_legacy_model_transport_factory = false;
+        self
     }
 
     /// Attach the shared session store so prompt lifecycle is owned here
@@ -394,8 +410,13 @@ impl RunManager {
         };
 
         // Get the current model config
-        let model_config = self.brain.current_model_config()?;
-        let checkpoint_model_id = model_config.model_id.clone();
+        let ModelTransportSelection {
+            transport: model_transport,
+            settings: model_settings,
+        } = self
+            .model_transport_factory
+            .create(self.brain.current_model_name())?;
+        let checkpoint_model_id = model_settings.model_id.clone();
         let model_history = if let (Some(session_id), Some(session_manager)) =
             (session_id.as_ref(), self.session_manager.as_ref())
         {
@@ -446,7 +467,7 @@ impl RunManager {
 
         // Shared context snapshot for side-channel `/btw` queries.
         let context_snapshot = Arc::new(RwLock::new(Vec::<Message>::new()));
-        let max_ctx = model_config.max_context_tokens;
+        let max_ctx = model_settings.max_context_tokens;
         let usage_snapshot = Arc::new(RwLock::new(ContextUsageSnapshot::empty(max_ctx)));
         let model_window_snapshot = Arc::new(RwLock::new(Vec::<Message>::new()));
 
@@ -456,7 +477,9 @@ impl RunManager {
             session_id.clone(),
             prompt_id.clone(),
             self.brain.clone(),
-            model_config,
+            model_transport,
+            self.model_transport_factory.clone(),
+            model_settings,
             cmd_rx,
             producer_tx.clone(),
             seq.clone(),
@@ -1019,6 +1042,10 @@ impl RunManager {
 
     /// Update the active configuration.
     pub fn update_config(&mut self, config: crate::config::Config) -> Result<()> {
+        if self.uses_legacy_model_transport_factory {
+            self.model_transport_factory =
+                Arc::new(LegacyOpenAITransportFactory::new(config.clone()));
+        }
         let brain_mut = Arc::make_mut(&mut self.brain);
         brain_mut.update_config(config);
         Ok(())

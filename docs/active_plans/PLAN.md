@@ -22,12 +22,16 @@ artifact storage, provider configuration, or device-specific tools.
 ## Active slice
 
 - [x] Record the legacy source with the `legacy-baseline` tag.
-- [ ] Establish formatting, lint, and test CI.
+- [x] Establish formatting, lint, and test CI.
 - [ ] Add public main-loop contract coverage.
 - [x] Extract serializable protocol data with legacy re-exports.
 - [x] Add the stable runtime command/event/state protocol.
 - [x] Introduce typed public errors.
 - [x] Introduce opaque `ArtifactRef`.
+- [x] Define `ModelTransport` and route Run streaming, compaction, retry, and
+  model switching through the injected seam via a legacy adapter.
+- [ ] Extract provider HTTP and SSE implementations into
+  `agent-provider-openai`.
 
 ## Required checks
 

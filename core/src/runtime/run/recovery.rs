@@ -29,7 +29,7 @@ impl Run {
                     recoverable: true,
                     message: format!("escalating max_tokens to {new_max_tokens}"),
                 });
-                self.client.set_max_tokens(new_max_tokens);
+                self.model_settings.max_output_tokens = Some(new_max_tokens);
                 RecoveryOutcome::Retry
             }
             RecoveryAction::Retry { delay_ms, reason } => {
@@ -58,13 +58,11 @@ impl Run {
                     recoverable: true,
                     message: format!("switching to fallback model: {model}"),
                 });
-                // Look up the new model config from the Brain's shared Config
-                // and rebuild the client directly (no &mut self on Arc<Brain> needed).
-                match self.brain.config.get_model(&model) {
-                    Some(model_config) => {
-                        let new_client = crate::client::OpenAIClient::new(model_config.clone());
-                        let max_tokens = new_client.model.max_context_tokens;
-                        self.client = new_client;
+                match self.model_transport_factory.create(&model) {
+                    Ok(selection) => {
+                        let max_tokens = selection.settings.max_context_tokens;
+                        self.model_transport = selection.transport;
+                        self.model_settings = selection.settings;
                         self.recovery_ctx = RecoveryContext::new(&model, max_tokens);
                         tracing::info!(
                             model = %model,
@@ -72,10 +70,11 @@ impl Run {
                         );
                         RecoveryOutcome::Retry
                     }
-                    None => {
+                    Err(error) => {
                         tracing::error!(
                             model = %model,
-                            "fallback model not found in config"
+                            %error,
+                            "fallback model transport could not be created"
                         );
                         RecoveryOutcome::GiveUp
                     }

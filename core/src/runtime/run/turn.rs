@@ -5,14 +5,17 @@ use futures::StreamExt;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::client::ClientCacheHint;
 use crate::client::streaming::{TokenAccumulator, ToolCallAccumulator};
 use crate::runtime::event::{Envelope, RunEvent};
 use crate::runtime::guard::EventGuard;
 use crate::runtime::tool_orchestrator::ToolOrchestrator;
 use crate::types::{CacheUsage, Message, MessageDelta, ReasoningState, StreamEvent, ToolCall};
+use agent_protocol::{ModelCacheHint, ModelCacheStrategy, ModelRequest};
 
-use super::{CACHE_IDLE_WARN_SECS, ModelTurnFailure, RecoveryOutcome, Run, RunError, TurnOutcome};
+use super::{
+    CACHE_IDLE_WARN_SECS, ModelStepFailure, ModelTurnFailure, RecoveryOutcome, Run, RunError,
+    TurnOutcome,
+};
 
 /// Gap between consecutive SSE events that warrants a live warn (ms).
 const LATENCY_GAP_WARN_MS: u64 = 2_000;
@@ -633,11 +636,15 @@ impl Run {
             // (for Anthropic) attach a cache breakpoint on the stable prefix.
             let cache_hint = {
                 let h = self.context.cache_hint();
-                ClientCacheHint {
+                ModelCacheHint {
                     stable_prefix_tokens: h.stable_prefix_tokens,
                     cacheable_prefix_tokens: h.cacheable_prefix_tokens,
                     can_reuse_cache: h.can_reuse_cache,
-                    strategy: h.strategy,
+                    strategy: match h.strategy {
+                        "full" => ModelCacheStrategy::Full,
+                        "partial" => ModelCacheStrategy::Partial,
+                        _ => ModelCacheStrategy::None,
+                    },
                     last_turn_elapsed_ms: h.last_turn_elapsed_ms,
                     expected_cold_miss: h.expected_cold_miss,
                 }
@@ -704,11 +711,17 @@ impl Run {
                             retry_checkpoint.merge_attempt(&attempt_partial);
                             return Err(ModelTurnFailure::Interrupted(retry_checkpoint));
                         }
-                        result = self.client.chat_completion_stream_with_hint_and_required_tool(
-                            &attempt_messages,
-                            &tools,
-                            Some(cache_hint),
-                            self.required_tool.as_deref(),
+                        result = self.model_transport.stream(
+                            ModelRequest {
+                                model: self.model_settings.model_id.clone(),
+                                max_output_tokens: self.model_settings.max_output_tokens,
+                                messages: attempt_messages,
+                                tools: tools.clone(),
+                                required_tool: self.required_tool.clone(),
+                                cache_hint: Some(cache_hint.clone()),
+                                metadata: Default::default(),
+                            },
+                            turn_cancel.clone(),
                         ) => result,
                     };
 
@@ -729,7 +742,7 @@ impl Run {
                             match res {
                                 Ok(r) => {
                                     if r.text.is_empty() && r.tool_calls.is_empty() {
-                                        Err("empty response from model — SSE stream had no useful events".to_string())
+                                        Err(ModelStepFailure::Untyped("empty response from model — SSE stream had no useful events".to_string()))
                                     } else {
                                         Ok(r)
                                     }
@@ -741,10 +754,10 @@ impl Run {
                                     retry_checkpoint.merge_attempt(&attempt_partial);
                                     return Err(ModelTurnFailure::Interrupted(retry_checkpoint));
                                 }
-                                Err(e) => Err(format!("Stream error: {e}")),
+                                Err(error) => Err(error),
                             }
                         }
-                        Err(e) => Err(e.to_string()),
+                        Err(e) => Err(ModelStepFailure::Typed(e)),
                     }
                 };
 
@@ -752,10 +765,11 @@ impl Run {
                     Ok(r) => {
                         break 'stream_loop Ok(r);
                     }
-                    Err(err_msg) => {
+                    Err(error) => {
+                        let err_msg = error.message();
                         retry_checkpoint.merge_attempt(&attempt_partial);
                         tracing::warn!(attempt = stream_attempt, error = %err_msg, "stream attempt failed");
-                        if stream_attempt < MAX_STREAM_RETRIES {
+                        if error.retryable() && stream_attempt < MAX_STREAM_RETRIES {
                             let delay_ms =
                                 (1000u64 * 2u64.pow(stream_attempt)).min(MAX_RETRY_DELAY_MS);
                             self.emit(RunEvent::Notice {
@@ -783,16 +797,20 @@ impl Run {
                             continue;
                         }
 
-                        break 'stream_loop Err(err_msg);
+                        break 'stream_loop Err(error);
                     }
                 }
             };
 
             let r = match stream_result {
                 Ok(res_val) => res_val,
-                Err(msg) => {
+                Err(error) => {
+                    let msg = error.message();
                     if turn_cancel.is_cancelled() {
                         return Err(ModelTurnFailure::Interrupted(retry_checkpoint));
+                    }
+                    if !error.retryable() {
+                        return Err(ModelTurnFailure::Failed(msg));
                     }
                     self.recovery_ctx.record_error(&msg);
                     match self.try_recover(&msg).await {
@@ -821,11 +839,11 @@ impl Run {
 
     pub(super) async fn collect_stream(
         &self,
-        stream: impl futures::Stream<Item = Result<StreamEvent>>,
+        stream: impl futures::Stream<Item = Result<StreamEvent, agent_protocol::RuntimeError>>,
         event_tx: &tokio::sync::mpsc::UnboundedSender<Envelope>,
         partial: &mut StreamPartial,
         turn_cancel: &tokio_util::sync::CancellationToken,
-    ) -> Result<ModelTurnResult> {
+    ) -> std::result::Result<ModelTurnResult, ModelStepFailure> {
         tracing::debug!("LATENCY: collect_stream start");
         let stream_t0 = Instant::now();
         let mut text_buffer = String::new();
@@ -898,8 +916,8 @@ impl Run {
             let flush_delay = tokens.pending_flush_delay();
             let event = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => anyhow::bail!("aborted"),
-                _ = turn_cancel.cancelled() => anyhow::bail!("interrupted by user steer"),
+                _ = self.cancel.cancelled() => return Err(ModelStepFailure::Untyped("aborted".into())),
+                _ = turn_cancel.cancelled() => return Err(ModelStepFailure::Untyped("interrupted by user steer".into())),
                 // Interval flush even when the upstream SSE pauses mid-burst.
                 _ = tokio::time::sleep(flush_delay.unwrap_or(std::time::Duration::ZERO)),
                     if flush_delay.is_some() => {
@@ -925,11 +943,11 @@ impl Run {
                     match result {
                         Ok(Some(event)) => event,
                         Ok(None) => break,
-                        Err(_) => anyhow::bail!("model stream idle timeout after {}s", STREAM_IDLE_TIMEOUT.as_secs()),
+                        Err(_) => return Err(ModelStepFailure::Untyped(format!("model stream idle timeout after {}s", STREAM_IDLE_TIMEOUT.as_secs()))),
                     }
                 }
             };
-            let event = event?;
+            let event = event.map_err(ModelStepFailure::Typed)?;
             let now = Instant::now();
             let since = now.duration_since(stream_t0).as_millis() as u64;
             if first_event_ms.is_none() {
@@ -1180,8 +1198,8 @@ impl Run {
                 Ok(calls) => calls,
                 Err(_) => {
                     tracing::error!("TURN: tool_calls accumulator panicked");
-                    return Err(anyhow::anyhow!(
-                        "tool call accumulator panicked — incomplete SSE stream"
+                    return Err(ModelStepFailure::Untyped(
+                        "tool call accumulator panicked — incomplete SSE stream".into(),
                     ));
                 }
             }
@@ -1294,7 +1312,7 @@ impl Run {
         else {
             return;
         };
-        let model_id = self.client.model.model_id.clone();
+        let model_id = self.model_settings.model_id.clone();
         let full_transcript = self.full_transcript.clone();
         let model_window = self.context.raw_messages().to_vec();
         let gen_arc = self.session_snapshot_gen.clone();

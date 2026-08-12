@@ -248,6 +248,50 @@ pub struct FunctionSchema {
     pub parameters: serde_json::Value,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCacheStrategy {
+    Full,
+    Partial,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelCacheHint {
+    pub stable_prefix_tokens: usize,
+    pub cacheable_prefix_tokens: usize,
+    pub can_reuse_cache: bool,
+    pub strategy: ModelCacheStrategy,
+    pub last_turn_elapsed_ms: u64,
+    pub expected_cold_miss: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModelSettings {
+    pub model_id: String,
+    pub max_context_tokens: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    pub max_iterations: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelRequest {
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u32>,
+    pub messages: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<ToolDefinition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub required_tool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_hint: Option<ModelCacheHint>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum ModelStreamEvent {
     TextDelta(String),
@@ -560,4 +604,27 @@ pub struct RuntimeError {
     pub retryable: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub details: BTreeMap<String, serde_json::Value>,
+}
+
+impl fmt::Display for RuntimeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for RuntimeError {}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let code = match self {
+            Self::Configuration => "configuration",
+            Self::ModelTransport => "model_transport",
+            Self::ToolExecution => "tool_execution",
+            Self::Context => "context",
+            Self::Cancelled => "cancelled",
+            Self::Protocol => "protocol",
+            Self::Internal => "internal",
+        };
+        f.write_str(code)
+    }
 }

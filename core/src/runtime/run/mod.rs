@@ -46,14 +46,13 @@ use tokio_util::sync::CancellationToken;
 
 use parking_lot::{Mutex, RwLock};
 
-use crate::client::OpenAIClient;
-use crate::config::ModelConfig;
 use crate::context::ContextEngine as Context;
 use crate::context::ContextUsageSnapshot;
 use crate::context_processor::ContextProcessor;
 use crate::error_recovery::{RecoveryContext, RecoveryEngine};
 use crate::hooks::HookRegistry;
 use crate::mode::AgentMode;
+use crate::model_transport::{ModelTransport, ModelTransportFactory};
 use crate::permission::PermissionPolicy;
 use crate::runtime::approval::ApprovalResolver;
 use crate::runtime::brain::Brain;
@@ -67,6 +66,7 @@ use crate::runtime::supervisor::ProcessSupervisor;
 use crate::skills::SkillManager;
 use crate::tools::ToolRegistry;
 use crate::types::{Message, Role, ToolExecutionMode};
+use agent_protocol::ModelSettings;
 
 /// Threshold for detecting cache expiry due to idle time.
 /// DeepSeek's prefix cache has an undocumented ~5–10 minute idle timeout.
@@ -89,6 +89,27 @@ enum ModelTurnFailure {
     Cancelled,
     Interrupted(turn::StreamPartial),
     Failed(String),
+}
+
+enum ModelStepFailure {
+    Typed(agent_protocol::RuntimeError),
+    Untyped(String),
+}
+
+impl ModelStepFailure {
+    fn message(&self) -> String {
+        match self {
+            Self::Typed(error) => error.to_string(),
+            Self::Untyped(message) => message.clone(),
+        }
+    }
+
+    fn retryable(&self) -> bool {
+        match self {
+            Self::Typed(error) => error.retryable,
+            Self::Untyped(_) => true,
+        }
+    }
 }
 
 /// Error type for the run loop.
@@ -116,7 +137,9 @@ pub struct Run {
     // ── Per-Run state (not shared) ────────────────────────────────
     state: RunState,
     context: Context,
-    client: OpenAIClient,
+    model_transport: Arc<dyn ModelTransport>,
+    model_transport_factory: Arc<dyn ModelTransportFactory>,
+    model_settings: ModelSettings,
     registry: ToolRegistry,
     /// A run-scoped tool that must complete before a text-only Final is valid.
     /// Structured custom-agent mentions use this to make dispatch a runtime
@@ -244,7 +267,9 @@ impl Run {
         session_id: Option<String>,
         prompt_id: Option<String>,
         brain: Arc<Brain>,
-        model_config: ModelConfig,
+        model_transport: Arc<dyn ModelTransport>,
+        model_transport_factory: Arc<dyn ModelTransportFactory>,
+        model_settings: ModelSettings,
         cmd_rx: mpsc::Receiver<RunCommand>,
         event_tx: mpsc::UnboundedSender<Envelope>,
         seq: Arc<AtomicU64>,
@@ -260,13 +285,12 @@ impl Run {
         session_manager: Option<Arc<crate::session::SessionManager>>,
         scoped_tool_factory: Option<ScopedToolFactory>,
     ) -> anyhow::Result<Self> {
-        let client = brain.build_client()?;
         let permission_policy = brain.build_permission_policy();
         let recovery = brain.build_recovery();
 
         let identity = brain.identity_text();
-        let max_context_tokens = model_config.max_context_tokens;
-        let max_iterations = model_config.max_iterations;
+        let max_context_tokens = model_settings.max_context_tokens;
+        let max_iterations = model_settings.max_iterations;
 
         // Build the supervisor BEFORE the registry so we can inject it
         // into the ShellTool. The supervisor is owned by the Run and
@@ -319,7 +343,7 @@ impl Run {
             registry.remove_all(&["subagent", "subagents"]);
             crate::tools::subagent::register_subagent_tools(
                 &mut registry,
-                model_config.clone(),
+                brain.current_model_config()?,
                 available_tools,
                 session_manager.clone(),
                 brain.permission_config().clone(),
@@ -372,7 +396,7 @@ impl Run {
             }
         }
 
-        let recovery_ctx = RecoveryContext::new(&model_config.model_id, max_context_tokens);
+        let recovery_ctx = RecoveryContext::new(&model_settings.model_id, max_context_tokens);
         let hooks = brain.build_hooks();
 
         // Seed the canonical archive and compactable model window independently.
@@ -405,7 +429,9 @@ impl Run {
             skill_manager,
             state: RunState::Created,
             context,
-            client,
+            model_transport,
+            model_transport_factory,
+            model_settings,
             registry,
             required_tool,
             permission_policy,

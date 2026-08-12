@@ -1,7 +1,8 @@
 use agent_protocol::{
     ApprovalChoice, ArtifactRef, ErrorCode, EventDurability, EventEnvelope, FunctionCall, Message,
-    ModelStreamEvent, RunState, RuntimeCommand, RuntimeError, RuntimeEvent, ToolCall,
-    ToolDefinition, ToolExecutionMode, ToolResultRecord,
+    ModelCacheHint, ModelCacheStrategy, ModelRequest, ModelSettings, ModelStreamEvent, RunState,
+    RuntimeCommand, RuntimeError, RuntimeEvent, ToolCall, ToolDefinition, ToolExecutionMode,
+    ToolResultRecord,
 };
 
 fn assert_serializable<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
@@ -13,6 +14,10 @@ fn public_protocol_types_are_serializable() {
     assert_serializable::<ToolDefinition>();
     assert_serializable::<ToolResultRecord>();
     assert_serializable::<ModelStreamEvent>();
+    assert_serializable::<ModelCacheHint>();
+    assert_serializable::<ModelCacheStrategy>();
+    assert_serializable::<ModelRequest>();
+    assert_serializable::<ModelSettings>();
     assert_serializable::<ToolExecutionMode>();
     assert_serializable::<RuntimeCommand>();
     assert_serializable::<RuntimeEvent>();
@@ -20,6 +25,25 @@ fn public_protocol_types_are_serializable() {
     assert_serializable::<RunState>();
     assert_serializable::<RuntimeError>();
     assert_serializable::<ArtifactRef>();
+}
+
+#[test]
+fn model_request_contains_only_transport_inputs() {
+    let request = ModelRequest {
+        model: "mock-model".into(),
+        max_output_tokens: Some(1024),
+        messages: vec![Message::user("hello")],
+        tools: vec![],
+        required_tool: None,
+        cache_hint: None,
+        metadata: Default::default(),
+    };
+
+    let value = serde_json::to_value(request).unwrap();
+    assert_eq!(value["model"], "mock-model");
+    assert_eq!(value["max_output_tokens"], 1024);
+    assert!(value.get("api_key").is_none());
+    assert!(value.get("base_url").is_none());
 }
 
 #[test]

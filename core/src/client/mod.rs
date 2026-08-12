@@ -38,6 +38,21 @@ pub struct OpenAIClient {
     fallback_client: Option<Box<OpenAIClient>>,
 }
 
+fn apply_request_max_output_tokens(
+    body: &mut Value,
+    api_mode: ApiMode,
+    max_output_tokens: Option<u32>,
+) {
+    let Some(max_output_tokens) = max_output_tokens else {
+        return;
+    };
+    let field = match api_mode {
+        ApiMode::Responses => "max_output_tokens",
+        ApiMode::ChatCompletions | ApiMode::AnthropicMessages => "max_tokens",
+    };
+    body[field] = serde_json::json!(max_output_tokens);
+}
+
 impl OpenAIClient {
     pub fn new(model: ModelConfig) -> Self {
         Self::with_fallback(model, None)
@@ -266,7 +281,7 @@ impl OpenAIClient {
         &self,
         messages: &[Message],
         tools: &[ToolDefinition],
-    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>>> {
+    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>> + use<>> {
         self.chat_completion_stream_with_hint(messages, tools, None)
             .await
     }
@@ -278,7 +293,7 @@ impl OpenAIClient {
         messages: &[Message],
         tools: &[ToolDefinition],
         cache_hint: Option<ClientCacheHint>,
-    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>>> {
+    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>> + use<>> {
         self.chat_completion_stream_with_hint_and_required_tool(messages, tools, cache_hint, None)
             .await
     }
@@ -291,9 +306,27 @@ impl OpenAIClient {
         tools: &[ToolDefinition],
         cache_hint: Option<ClientCacheHint>,
         required_tool: Option<&str>,
-    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>>> {
+    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>> + use<>> {
+        self.chat_completion_stream_for_request(messages, tools, cache_hint, required_tool, None)
+            .await
+    }
+
+    /// Legacy transport entry point with per-request output token settings.
+    pub async fn chat_completion_stream_for_request(
+        &self,
+        messages: &[Message],
+        tools: &[ToolDefinition],
+        cache_hint: Option<ClientCacheHint>,
+        required_tool: Option<&str>,
+        max_output_tokens: Option<u32>,
+    ) -> Result<impl futures::Stream<Item = Result<StreamEvent>> + use<>> {
         let request_t0 = std::time::Instant::now();
-        let body = self.build_request_body(messages, tools, true, cache_hint, required_tool);
+        let mut body = self.build_request_body(messages, tools, true, cache_hint, required_tool);
+        apply_request_max_output_tokens(
+            &mut body,
+            self.model.resolved_api_mode(),
+            max_output_tokens,
+        );
         let request_build_ms = request_t0.elapsed().as_millis() as u64;
         let network_t0 = std::time::Instant::now();
         let resp = self.send_with_retry(&body).await?;
@@ -502,5 +535,23 @@ trait OptionExt<T> {
 impl<T> OptionExt<T> for Option<T> {
     fn bail_if_none(self, msg: &str) -> Result<T> {
         self.ok_or_else(|| anyhow::anyhow!("{msg}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_token_override_uses_each_provider_wire_field() {
+        for (mode, field) in [
+            (ApiMode::ChatCompletions, "max_tokens"),
+            (ApiMode::Responses, "max_output_tokens"),
+            (ApiMode::AnthropicMessages, "max_tokens"),
+        ] {
+            let mut body = serde_json::json!({});
+            apply_request_max_output_tokens(&mut body, mode, Some(2048));
+            assert_eq!(body[field], 2048);
+        }
     }
 }

@@ -60,7 +60,7 @@ impl Run {
         };
         let user_images = std::mem::take(&mut self.pending_user_images);
         self.append_conversation(
-            Message::user_with_model(&display_input, &self.client.model.model_id)
+            Message::user_with_model(&display_input, &self.model_settings.model_id)
                 .with_images(user_images),
         );
         // save_session_snapshot refreshes the shared snapshots before it queues

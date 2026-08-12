@@ -21,6 +21,7 @@ use crate::hooks::HookRegistry;
 use crate::memory::MemoryManager;
 use crate::memory::reflection::ReflectionDaemon;
 use crate::mode::AgentMode;
+use crate::model_transport::LegacyOpenAITransportFactory;
 use crate::permission::{PermissionConfig, PermissionPolicy};
 use crate::prompt;
 use crate::reflector::Reflector;
@@ -368,39 +369,7 @@ impl Brain {
     /// cheap to construct (shares an HTTP connection pool internally).
     pub fn build_client(&self) -> Result<OpenAIClient> {
         let model_config = self.current_model_config()?;
-
-        // Build fallback chain (up to 3 levels deep).
-        let mut current = model_config.clone();
-        let mut fallbacks = Vec::new();
-        for _ in 0..3 {
-            if let Some(ref fallback_name) = current.fallback_model {
-                if let Some(fallback_cfg) = self.config.get_model(fallback_name) {
-                    fallbacks.push(fallback_cfg.clone());
-                    current = fallback_cfg.clone();
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-
-        let mut client_opt: Option<OpenAIClient> = None;
-        for fallback_cfg in fallbacks.into_iter().rev() {
-            if let Some(child) = client_opt {
-                client_opt = Some(OpenAIClient::with_fallback(fallback_cfg, Some(child)));
-            } else {
-                client_opt = Some(OpenAIClient::new(fallback_cfg));
-            }
-        }
-
-        let client = if let Some(child) = client_opt {
-            OpenAIClient::with_fallback(model_config, Some(child))
-        } else {
-            OpenAIClient::new(model_config)
-        };
-
-        Ok(client)
+        Ok(LegacyOpenAITransportFactory::new(self.config.clone()).build_client(model_config))
     }
 
     /// Build an `OpenAIClient` for a specific purpose (`"btw"` / `"learn"`).

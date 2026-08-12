@@ -1,6 +1,8 @@
 //! Context compaction — chunked drop and LLM-based summarization (PLAN-0016).
 
 use crate::types::Message;
+use agent_protocol::ModelRequest;
+use futures::StreamExt;
 
 use super::Run;
 
@@ -63,6 +65,38 @@ fn compaction_stage_strategy(chunked: bool, trimmed: bool) -> Option<&'static st
 }
 
 impl Run {
+    async fn request_compaction_summary(&self, prompt: &str) -> Option<String> {
+        let mut stream = self
+            .model_transport
+            .stream(
+                ModelRequest {
+                    model: self.model_settings.model_id.clone(),
+                    max_output_tokens: self.model_settings.max_output_tokens,
+                    messages: vec![Message::system(prompt)],
+                    tools: vec![],
+                    required_tool: None,
+                    cache_hint: None,
+                    metadata: Default::default(),
+                },
+                self.cancel.clone(),
+            )
+            .await
+            .ok()?;
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event.ok()? {
+                crate::types::StreamEvent::TextDelta(delta) => text.push_str(&delta),
+                crate::types::StreamEvent::Done
+                | crate::types::StreamEvent::CompleteWithUsage { .. } => break,
+                _ => {}
+            }
+        }
+        if self.cancel.is_cancelled() {
+            return None;
+        }
+        (!text.is_empty()).then_some(text)
+    }
+
     /// Compact strategy (Stage: Compact).
     ///
     /// Two-tier approach optimized for DeepSeek prefix caching:
@@ -79,8 +113,8 @@ impl Run {
     pub(super) async fn maybe_compact(&mut self) {
         let full_len_before = self.full_transcript.len();
         let current = self.context.current_token_count();
-        let max_tokens = self.client.model.max_context_tokens;
-        let max_output = self.client.model.max_tokens.map(|n| n as usize);
+        let max_tokens = self.model_settings.max_context_tokens;
+        let max_output = self.model_settings.max_output_tokens.map(|n| n as usize);
         let context_len = self.context.len();
         let target_tokens = match compact_decision(
             max_tokens,
@@ -175,10 +209,9 @@ impl Run {
             }
         };
 
-        let messages = vec![Message::system(&request.prompt)];
-        let (result_text, _) = match self.client.chat_completion(&messages, &[]).await {
-            Ok(r) => r,
-            Err(_) => {
+        let result_text = match self.request_compaction_summary(&request.prompt).await {
+            Some(result) => result,
+            None => {
                 self.fallback_micro_compact(context_len, current, full_len_before)
                     .await;
                 return;
@@ -236,10 +269,9 @@ impl Run {
             }
         };
 
-        let messages = vec![Message::system(&request.prompt)];
-        let (result_text, _) = match self.client.chat_completion(&messages, &[]).await {
-            Ok(r) => r,
-            Err(_) => {
+        let result_text = match self.request_compaction_summary(&request.prompt).await {
+            Some(result) => result,
+            None => {
                 self.fallback_micro_compact(self.context.len(), tokens_before, full_len_before)
                     .await;
                 return;
@@ -313,7 +345,7 @@ impl Run {
         else {
             return;
         };
-        let model_id = self.client.model.model_id.clone();
+        let model_id = self.model_settings.model_id.clone();
         let prompt_id = self.prompt_id.clone();
         let full_transcript = self.full_transcript.clone();
         let model_window = self.context.raw_messages().to_vec();
