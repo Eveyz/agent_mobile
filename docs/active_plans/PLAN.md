@@ -40,6 +40,9 @@ artifact storage, provider configuration, or device-specific tools.
   to their default tool registry.
 - [x] Remove shell/path/host analysis and execution hooks from runtime tool
   orchestration.
+- [x] Define `ContextProvider` and collapse product context into a single
+  `dynamic_context` segment.
+- [x] Remove Run's direct memory/skill refresh path and todo-based Final gate.
 
 ## Required checks
 

@@ -63,11 +63,10 @@ use crate::runtime::input::InputResolver;
 use crate::runtime::state::RunState;
 use crate::runtime::steering::SteeringController;
 use crate::runtime::supervisor::ProcessSupervisor;
-use crate::skills::SkillManager;
 use crate::tools::ToolRegistry;
 use crate::types::{Message, Role, ToolExecutionMode};
 use agent_protocol::ModelSettings;
-use agent_runtime::ToolHost;
+use agent_runtime::{ContextProvider, ToolHost};
 
 /// Threshold for detecting cache expiry due to idle time.
 /// DeepSeek's prefix cache has an undocumented ~5–10 minute idle timeout.
@@ -132,9 +131,6 @@ pub struct Run {
 
     /// The shared, reusable brain.
     brain: Arc<Brain>,
-    /// Workspace-scoped skill state for this Run.
-    skill_manager: Option<Arc<Mutex<SkillManager>>>,
-
     // ── Per-Run state (not shared) ────────────────────────────────
     state: RunState,
     context: Context,
@@ -142,6 +138,7 @@ pub struct Run {
     model_transport_factory: Arc<dyn ModelTransportFactory>,
     model_settings: ModelSettings,
     tool_host: Arc<dyn ToolHost>,
+    context_provider: Arc<dyn ContextProvider>,
     tool_definitions: Vec<crate::types::ToolDefinition>,
     /// A run-scoped tool that must complete before a text-only Final is valid.
     /// Structured custom-agent mentions use this to make dispatch a runtime
@@ -194,9 +191,6 @@ pub struct Run {
     goal: Option<String>,
     /// Whether the pinned goal has been marked completed.
     goal_completed: bool,
-    /// How many times we've nudged the model to keep working a pinned goal
-    /// after it tried to end with text-only while todos were still pending.
-    goal_continue_nudges: u8,
 
     /// Runtime-owned task execution phase + active step + artifacts.
     /// Orthogonal to [`RunState`] (run lifetime).
@@ -270,6 +264,7 @@ impl Run {
         model_transport_factory: Arc<dyn ModelTransportFactory>,
         model_settings: ModelSettings,
         injected_tool_host: Option<Arc<dyn ToolHost>>,
+        context_provider: Arc<dyn ContextProvider>,
         cmd_rx: mpsc::Receiver<RunCommand>,
         event_tx: mpsc::UnboundedSender<Envelope>,
         seq: Arc<AtomicU64>,
@@ -435,13 +430,13 @@ impl Run {
             session_id,
             prompt_id,
             brain,
-            skill_manager,
             state: RunState::Created,
             context,
             model_transport,
             model_transport_factory,
             model_settings,
             tool_host,
+            context_provider,
             tool_definitions,
             required_tool,
             permission_policy,
@@ -479,7 +474,6 @@ impl Run {
             pending_user_images: Vec::new(),
             goal: initial_goal,
             goal_completed: initial_goal_completed,
-            goal_continue_nudges: 0,
             execution: ExecutionState::new(),
             file_ledger: crate::runtime::FileLedger::new(),
         })
@@ -549,20 +543,6 @@ impl Run {
     /// potentially large model window would add latency without new data.
     pub(crate) fn refresh_context_usage_snapshot(&self) {
         *self.usage_snapshot.write() = self.context.usage_snapshot();
-    }
-
-    /// Todo / plan store for this Run's session.
-    pub(crate) fn session_plan_store(&self) -> Arc<crate::todo::SessionPlanStore> {
-        self.brain.todo_lists.clone()
-    }
-
-    /// Active plan items for this session (detached snapshot for read-only sync).
-    pub(crate) fn session_todos(&self) -> Arc<parking_lot::Mutex<crate::todo::TodoList>> {
-        Arc::new(parking_lot::Mutex::new(
-            self.brain
-                .todo_lists
-                .active_list(self.session_id.as_deref()),
-        ))
     }
 
     /// Emit TodoUpdated from the current plans snapshot.

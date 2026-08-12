@@ -114,82 +114,11 @@ impl Run {
             self.append_conversation(Message::system(&learn_prompt));
         }
 
-        // Store the user turn in long-term memory off the request-critical path.
-        // The live model already has this message in its ContextEngine, and the
-        // memory write is best-effort, so local embedding/SQLite work must not
-        // delay the first provider request.
-        if let Some(ref mem) = self.brain.memory {
-            if self.brain.memory_mode() != crate::config::MemoryMode::Stateless {
-                let mem = mem.clone();
-                let user_input = user_input.to_string();
-                let session_id = self.session_id.clone();
-                let reflection_daemon = self.brain.reflection_daemon.clone();
-                let _memory_write = tokio::task::spawn_blocking(move || {
-                    // Clone the model under the lock, then run inference without
-                    // holding the shared MemoryManager lock.
-                    let model = { mem.lock().embedding_model().cloned() };
-                    let embedding =
-                        model.map(|model| model.embed_single(&user_input).unwrap_or_default());
-                    let m = mem.lock();
-                    let memory_session_id = session_id.as_deref().unwrap_or_else(|| m.session_id());
-                    let stored = m.store_conversation_for_session_precomputed(
-                        memory_session_id,
-                        "user",
-                        &user_input,
-                        embedding.as_deref(),
-                    );
-                    let reflected_session_id = memory_session_id.to_string();
-                    drop(m);
-
-                    if stored.is_ok() {
-                        if let Some(daemon) = reflection_daemon {
-                            daemon.notify_session(&reflected_session_id);
-                        }
-                    }
-                });
-            }
-        }
-
-        // Skill auto-trigger: check user message against skill triggers and @skill: tags
-        let mut skill_misses: Vec<String> = Vec::new();
-        if let Some(ref sm) = self.skill_manager {
-            let mut mgr = sm.lock();
-            let sid = self.session_id.as_deref();
-            let matched_names: Vec<String> = mgr
-                .check_triggers_for(sid, user_input)
-                .iter()
-                .map(|s| s.name.clone())
-                .collect();
-            for name in matched_names {
-                mgr.activate_for(sid, &name);
-            }
-
-            let (_activated, missing) = mgr.activate_mentions_in(sid, user_input);
-            skill_misses = missing;
-        }
-        for name in skill_misses {
-            self.emit(RunEvent::Notice {
-                code: "skill_not_found".to_string(),
-                severity: "warning".to_string(),
-                recoverable: true,
-                message: format!(
-                    "Skill '{name}' not found; use skill_list to see available skills."
-                ),
-            });
-        }
-
         // /goal clear — drop session-level pin for this Run (persistence cleared by Tauri).
         if is_goal_clear {
             self.goal = None;
             self.goal_completed = false;
-            self.goal_continue_nudges = 0;
-            if let Some(ref sid) = self.session_id {
-                self.brain.todo_lists.clear_session(sid);
-            } else {
-                self.brain.todo_lists.clear_session("");
-            }
             self.emit(RunEvent::GoalCleared);
-            self.emit_plans_updated();
         }
 
         // /goal <text>: pin a new goal (do NOT auto-decompose).
@@ -198,14 +127,7 @@ impl Run {
         if let Some(ref g) = new_goal {
             self.goal = Some(g.clone());
             self.goal_completed = false;
-            self.goal_continue_nudges = 0;
-            if let Some(ref sid) = self.session_id {
-                self.brain.todo_lists.clear_session(sid);
-            } else {
-                self.brain.todo_lists.clear_session("");
-            }
             self.emit(RunEvent::GoalSet { goal: g.clone() });
-            self.emit_plans_updated();
         } else if !is_goal_clear {
             // Inherited session-level goal: re-emit so UI stays in sync on follow-ups.
             if let Some(g) = self.goal.clone() {
@@ -215,127 +137,6 @@ impl Run {
             }
         }
 
-        // New user prompt: park session-active plan if it belongs to another prompt.
-        if !is_goal_clear
-            && new_goal.is_none()
-            && !is_learn
-            && !crate::todo::is_plan_park_cmd(trimmed)
-            && !crate::todo::is_plan_clear_cmd(trimmed)
-            && !crate::todo::is_plan_resume_cmd(trimmed)
-            && !crate::todo::is_bare_continue(trimmed)
-            && !crate::todo::is_explicit_plan_resume(trimmed)
-            && !trimmed.is_empty()
-        {
-            if self
-                .brain
-                .todo_lists
-                .park_active_if_other_prompt(self.session_id.as_deref(), self.prompt_id.as_deref())
-            {
-                self.emit_plans_updated();
-            }
-        }
-
-        // /plan park | /plan clear | /plan resume — explicit plan lifecycle.
-        let is_plan_park = crate::todo::is_plan_park_cmd(trimmed);
-        let is_plan_clear = crate::todo::is_plan_clear_cmd(trimmed);
-        let is_plan_resume = crate::todo::is_plan_resume_cmd(trimmed);
-        if is_plan_park {
-            let _ = self
-                .brain
-                .todo_lists
-                .park_active(self.session_id.as_deref());
-            self.emit_plans_updated();
-            self.execution.set_resume_hint(
-                "Active plan parked. Answer the user; do not advance parked steps.".to_string(),
-            );
-        } else if is_plan_clear {
-            if let Some(ref sid) = self.session_id {
-                self.brain.todo_lists.clear_session(sid);
-            } else {
-                self.brain.todo_lists.clear_session("");
-            }
-            self.emit_plans_updated();
-            self.execution
-                .sync_from_todos(&crate::todo::TodoList::new());
-        } else if is_plan_resume || crate::todo::is_explicit_plan_resume(trimmed) {
-            use crate::todo::ResumeTarget;
-            match crate::todo::parse_resume_target(trimmed) {
-                ResumeTarget::PlanId(id) => {
-                    match self
-                        .brain
-                        .todo_lists
-                        .activate(self.session_id.as_deref(), &id)
-                    {
-                        Ok(()) => {
-                            let list = self
-                                .brain
-                                .todo_lists
-                                .active_list(self.session_id.as_deref());
-                            self.execution.sync_from_todos(&list);
-                            self.execution.set_resume_hint(
-                                "Plan resumed. Continue the NEXT incomplete step with tools."
-                                    .to_string(),
-                            );
-                            self.emit_plans_updated();
-                        }
-                        Err(e) => {
-                            self.execution.set_resume_hint(format!(
-                                "Could not resume plan: {e}. Call ask_user or name the plan clearly."
-                            ));
-                        }
-                    }
-                }
-                ResumeTarget::Title(title) => {
-                    match self
-                        .brain
-                        .todo_lists
-                        .activate_by_title(self.session_id.as_deref(), &title)
-                    {
-                        Ok(_) => {
-                            let list = self
-                                .brain
-                                .todo_lists
-                                .active_list(self.session_id.as_deref());
-                            self.execution.sync_from_todos(&list);
-                            self.execution.set_resume_hint(format!(
-                                "Plan \"{title}\" resumed. Continue the NEXT incomplete step with tools."
-                            ));
-                            self.emit_plans_updated();
-                        }
-                        Err(_) => {
-                            // Title ambiguous/missing — fall back to single-parked / ask_user.
-                            self.apply_continue_resolution();
-                        }
-                    }
-                }
-                ResumeTarget::Unspecified => {
-                    self.apply_continue_resolution();
-                }
-            }
-        } else if crate::todo::is_bare_continue(trimmed)
-            && self
-                .brain
-                .todo_lists
-                .has_resumable_work(self.session_id.as_deref())
-        {
-            // Ambiguous "continue" — ask whether to resume the plan.
-            self.apply_bare_continue_ask();
-        } else if crate::todo::looks_like_detour(trimmed) {
-            // Explicit side-channel (btw / quick question): park active so Final-block doesn't hijack.
-            let has_active_incomplete = self
-                .brain
-                .todo_lists
-                .with_active(self.session_id.as_deref(), |list| list.has_incomplete());
-            if has_active_incomplete {
-                let _ = self
-                    .brain
-                    .todo_lists
-                    .park_active(self.session_id.as_deref());
-                self.emit_plans_updated();
-            }
-        }
-        // Object-bearing continue ("继续算斐波那契") falls through as a normal turn.
-
         // Run the loop
         let result = self.run_loop().await;
 
@@ -344,9 +145,6 @@ impl Run {
 
         match result {
             Ok(text) => {
-                // Auto-session-summary: write a brief memory file
-                self.write_session_memory(&text);
-
                 // Emit cumulative cache metrics before final completion event.
                 if self.cache_metrics.has_data() {
                     self.emit(RunEvent::CacheSummary {
@@ -438,69 +236,12 @@ impl Run {
 
             match self.run_turn(turn_index).await {
                 Ok(TurnOutcome::Final(text)) => {
-                    // Soft autopilot: block premature Final while Execute/Verify
-                    // still has incomplete steps (goal-pinned or not).
-                    if self.should_block_premature_final() {
-                        self.execution.note_final_blocked();
-                        self.goal_continue_nudges = self.goal_continue_nudges.saturating_add(1);
-                        let step = self
-                            .execution
-                            .active_step_id
-                            .clone()
-                            .unwrap_or_else(|| "next pending".into());
-                        let nudge = format!(
-                            "[System] Execution phase is `{}` with incomplete steps. \
-                             Do NOT stop with prose only. Continue step {step} with tools \
-                             (todo_update as you go). Do not replan unless force=true.",
-                            self.execution.phase
-                        );
-                        self.append_conversation(Message::system(&nudge));
-                        self.last_turn_end_time = Some(Instant::now());
-                        self.current_turn_id = None;
-                        continue;
-                    }
-                    // Successful Final in Verify with all todos done → Done.
-                    {
-                        use crate::runtime::execution::ExecutionPhase;
-                        let all_done = {
-                            let todos = self.session_todos();
-                            let list = todos.lock();
-                            !list.items.is_empty()
-                                && list
-                                    .items
-                                    .iter()
-                                    .all(|i| i.status == crate::todo::TodoStatus::Completed)
-                        };
-                        if all_done && self.execution.phase == ExecutionPhase::Verify {
-                            self.execution.mark_verified_done();
-                        }
-                    }
                     return Ok(text);
                 }
                 Ok(TurnOutcome::Continue) => {}
                 Err(RunError::Cancelled) => return Err(RunError::Cancelled),
                 Err(RunError::Failed(e)) => return Err(RunError::Failed(e)),
             }
-            // /goal: emit GoalCompleted once all todos are done
-            if let Some(ref goal) = self.goal {
-                if !self.goal_completed {
-                    let all_done = {
-                        let todos = self.session_todos();
-                        let list = todos.lock();
-                        !list.items.is_empty()
-                            && list
-                                .items
-                                .iter()
-                                .all(|i| i.status == crate::todo::TodoStatus::Completed)
-                    };
-                    if all_done {
-                        let goal_text = goal.clone();
-                        self.goal_completed = true;
-                        self.emit(RunEvent::GoalCompleted { goal: goal_text });
-                    }
-                }
-            }
-
             // Turn ended — clear the active turn id and record timestamp.
             self.last_turn_end_time = Some(Instant::now());
             self.current_turn_id = None;
@@ -543,23 +284,6 @@ impl Run {
                     self.resolve_input(&prompt_id, &answer);
                 }
                 RunCommand::FollowUp { message } => {
-                    let mut skill_misses: Vec<String> = Vec::new();
-                    if let Some(ref sm) = self.skill_manager {
-                        let mut mgr = sm.lock();
-                        let sid = self.session_id.as_deref();
-                        let (_activated, missing) = mgr.activate_mentions_in(sid, &message);
-                        skill_misses = missing;
-                    }
-                    for name in skill_misses {
-                        self.emit(RunEvent::Notice {
-                            code: "skill_not_found".to_string(),
-                            severity: "warning".to_string(),
-                            recoverable: true,
-                            message: format!(
-                                "Skill '{name}' not found; use skill_list to see available skills."
-                            ),
-                        });
-                    }
                     self.follow_up_queue.push_back(Message::user(&message));
                 }
                 RunCommand::ClearQueues => {
@@ -617,24 +341,6 @@ impl Run {
                 steer_id: entry.id.clone(),
                 message: entry.raw_text.clone(),
             });
-            // Activate @skill: mentions in steer text the same as initial input.
-            let mut skill_misses: Vec<String> = Vec::new();
-            if let Some(ref sm) = self.skill_manager {
-                let mut mgr = sm.lock();
-                let sid = self.session_id.as_deref();
-                let (_activated, missing) = mgr.activate_mentions_in(sid, &entry.raw_text);
-                skill_misses = missing;
-            }
-            for name in skill_misses {
-                self.emit(RunEvent::Notice {
-                    code: "skill_not_found".to_string(),
-                    severity: "warning".to_string(),
-                    recoverable: true,
-                    message: format!(
-                        "Skill '{name}' not found; use skill_list to see available skills."
-                    ),
-                });
-            }
             self.append_conversation(entry.message);
         }
         Ok(injected)
@@ -671,23 +377,6 @@ impl Run {
                     self.resolve_input(&prompt_id, &answer);
                 }
                 Some(RunCommand::FollowUp { message }) => {
-                    let mut skill_misses: Vec<String> = Vec::new();
-                    if let Some(ref sm) = self.skill_manager {
-                        let mut mgr = sm.lock();
-                        let sid = self.session_id.as_deref();
-                        let (_activated, missing) = mgr.activate_mentions_in(sid, &message);
-                        skill_misses = missing;
-                    }
-                    for name in skill_misses {
-                        self.emit(RunEvent::Notice {
-                            code: "skill_not_found".to_string(),
-                            severity: "warning".to_string(),
-                            recoverable: true,
-                            message: format!(
-                                "Skill '{name}' not found; use skill_list to see available skills."
-                            ),
-                        });
-                    }
                     self.follow_up_queue.push_back(Message::user(&message));
                 }
                 Some(RunCommand::ClearQueues) => {
@@ -743,167 +432,5 @@ impl Run {
         } else {
             tracing::debug!(prompt_id, "clarification prompt not found");
         }
-    }
-
-    /// Whether a text-only Final should be rejected so the agent keeps working.
-    /// Uses runtime ExecutionPhase (not only pinned goal).
-    fn should_block_premature_final(&self) -> bool {
-        // Ask/Plan are review/Q&A modes — never force-continue on leftover todos.
-        if !matches!(self.mode, crate::mode::AgentMode::Build) {
-            return false;
-        }
-        let list = self
-            .brain
-            .todo_lists
-            .active_list(self.session_id.as_deref());
-        if self.execution.should_block_final(&list) {
-            return true;
-        }
-        // Legacy goal nudge: empty plan under an active goal still needs work.
-        const MAX_NUDGES: u8 = 5;
-        if self.goal.is_none() || self.goal_completed || self.goal_continue_nudges >= MAX_NUDGES {
-            return false;
-        }
-        list.items.is_empty()
-            || list
-                .items
-                .iter()
-                .any(|i| i.status != crate::todo::TodoStatus::Completed)
-    }
-
-    fn apply_continue_resolution(&mut self) {
-        use crate::mode::AgentMode;
-        use crate::todo::ContinueResolution;
-
-        // Ask/Plan must not be nudged toward todo tools.
-        if matches!(self.mode, AgentMode::Ask | AgentMode::Plan) {
-            let hint = match self.mode {
-                AgentMode::Ask => {
-                    "Continue answering with read-only tools if needed, then respond in text. \
-                     File writes and checklist tools are unavailable in Ask mode."
-                }
-                AgentMode::Plan => {
-                    "Continue research, then write or update `plan.md` via write_file for user review. \
-                     Do not implement source changes in Plan mode."
-                }
-                AgentMode::Build => unreachable!(),
-            };
-            self.execution.set_resume_hint(hint.to_string());
-            self.emit_plans_updated();
-            return;
-        }
-
-        match self
-            .brain
-            .todo_lists
-            .resolve_continue(self.session_id.as_deref())
-        {
-            ContinueResolution::NothingParked => {
-                // Maybe already active — sync; else hint.
-                let list = self
-                    .brain
-                    .todo_lists
-                    .active_list(self.session_id.as_deref());
-                if list.has_incomplete() {
-                    self.execution.sync_from_todos(&list);
-                    if let Some(id) = self.execution.active_step_id.clone() {
-                        self.execution.set_resume_hint(format!(
-                            "Resume active plan step {id}. Do not todo_write unless the plan is wrong."
-                        ));
-                    }
-                } else {
-                    self.execution.set_resume_hint(
-                        "Nothing parked to resume. Ask what to work on, or todo_write a plan."
-                            .to_string(),
-                    );
-                }
-                self.emit_plans_updated();
-            }
-            ContinueResolution::Activated { title, .. } => {
-                let list = self
-                    .brain
-                    .todo_lists
-                    .active_list(self.session_id.as_deref());
-                self.execution.sync_from_todos(&list);
-                let step = self
-                    .execution
-                    .active_step_id
-                    .clone()
-                    .unwrap_or_else(|| "next".into());
-                self.execution.set_resume_hint(format!(
-                    "Resumed plan \"{title}\". Continue step {step} with tools; \
-                     do NOT todo_write unless the plan is wrong."
-                ));
-                self.emit_plans_updated();
-            }
-            ContinueResolution::Choose(parked) => {
-                let mut choices = String::from(
-                    "Multiple parked plans. Call ask_user with ONE question listing these options \
-                     (use plan ids as option ids). Default/latest is first:\n",
-                );
-                for (i, p) in parked.iter().enumerate() {
-                    choices.push_str(&format!(
-                        "  {}. id={} \"{}\" ({}/{})\n",
-                        i + 1,
-                        p.id,
-                        p.title,
-                        p.completed,
-                        p.total
-                    ));
-                }
-                choices.push_str(
-                    "After the user picks, the runtime will activate via /plan resume <id> \
-                     or you may tell them to click Resume in the UI. Do not invent todo ids.",
-                );
-                self.execution.set_resume_hint(choices);
-                self.emit_plans_updated();
-            }
-        }
-    }
-
-    /// Bare "continue" with resumable work — force ask_user to avoid hijacking.
-    fn apply_bare_continue_ask(&mut self) {
-        use crate::mode::AgentMode;
-        if matches!(self.mode, AgentMode::Ask | AgentMode::Plan) {
-            self.apply_continue_resolution();
-            return;
-        }
-
-        let latest = self
-            .brain
-            .todo_lists
-            .latest_parked(self.session_id.as_deref());
-        let active = self
-            .brain
-            .todo_lists
-            .active_list(self.session_id.as_deref());
-        let (label, progress) = if let Some(p) = latest {
-            (p.title, format!("{}/{}", p.completed, p.total))
-        } else if active.has_incomplete() {
-            let (done, total) = active.progress_counts();
-            let title = self
-                .brain
-                .todo_lists
-                .snapshot(self.session_id.as_deref())
-                .active_plan_title
-                .unwrap_or_else(|| "current plan".into());
-            (title, format!("{done}/{total}"))
-        } else {
-            self.execution.set_resume_hint(
-                "Nothing to resume. Ask what to work on, or todo_write a plan.".to_string(),
-            );
-            return;
-        };
-
-        self.execution.set_resume_hint(format!(
-            "The user said a bare \"continue\" which is ambiguous. Call ask_user with ONE question:\n\
-             \"Continue executing the plan '{label}' ({progress}), or do something else?\"\n\
-             Options:\n\
-             - id=resume_plan label=\"Continue plan: {label} ({progress})\"\n\
-             - id=not_plan label=\"Not the plan — follow my message as written\"\n\
-             If they pick resume_plan, tell them to say /plan resume (or click Resume). \
-             If not_plan, answer their message without advancing parked steps."
-        ));
-        self.emit_plans_updated();
     }
 }

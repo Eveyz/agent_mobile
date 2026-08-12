@@ -6,6 +6,7 @@ pub mod compressor;
 pub mod config;
 pub mod context;
 pub mod context_processor;
+pub mod context_provider;
 pub mod cron;
 pub mod error_recovery;
 pub mod eval;
@@ -37,7 +38,7 @@ pub mod workflow;
 pub mod worktree;
 
 pub use agent_protocol::{ModelCacheHint, ModelCacheStrategy, ModelRequest, ModelSettings};
-pub use agent_runtime::{EmptyToolHost, ToolHost};
+pub use agent_runtime::{ContextProvider, EmptyContextProvider, EmptyToolHost, ToolHost};
 pub use config::{
     ApiMode, Config, MemoryConfig, MemoryMode, ModelConfig, ReflectionConfig, RuntimeOverrides,
     default_config_path, default_scaffold_config, load_or_init_default,

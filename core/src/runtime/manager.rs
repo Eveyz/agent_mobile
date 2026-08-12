@@ -41,7 +41,7 @@ use crate::runtime::steering::{SteerAcceptError, SteeringController};
 use crate::session::SessionManager;
 use crate::types::Message;
 use crate::worktree::WorktreeManager;
-use agent_runtime::{EmptyToolHost, ToolHost};
+use agent_runtime::{ContextProvider, EmptyContextProvider, EmptyToolHost, ToolHost};
 
 /// Capacity for the event broadcast channel per Run.
 const EVENT_CHANNEL_CAPACITY: usize = 1024;
@@ -152,6 +152,8 @@ pub struct RunManager {
     model_transport_factory: Arc<dyn ModelTransportFactory>,
     uses_legacy_model_transport_factory: bool,
     tool_host_source: ToolHostSource,
+    context_provider: Arc<dyn ContextProvider>,
+    legacy_context_provider: bool,
     runs: Mutex<HashMap<RunId, RunHandle>>,
     /// Optional session store. When set, create_run allocates a canonical
     /// prompt row and terminal events persist the transcript against it.
@@ -173,6 +175,8 @@ impl RunManager {
             model_transport_factory,
             uses_legacy_model_transport_factory: true,
             tool_host_source: ToolHostSource::Injected(Arc::new(EmptyToolHost)),
+            context_provider: Arc::new(EmptyContextProvider),
+            legacy_context_provider: false,
             runs: Mutex::new(HashMap::new()),
             session_manager: None,
         }
@@ -195,6 +199,13 @@ impl RunManager {
     /// runtimes intentionally start with an empty tool catalog.
     pub fn with_legacy_tool_defaults(mut self) -> Self {
         self.tool_host_source = ToolHostSource::LegacyDefaults;
+        self.legacy_context_provider = true;
+        self
+    }
+
+    pub fn with_context_provider(mut self, provider: Arc<dyn ContextProvider>) -> Self {
+        self.context_provider = provider;
+        self.legacy_context_provider = false;
         self
     }
 
@@ -504,6 +515,14 @@ impl RunManager {
             match &self.tool_host_source {
                 ToolHostSource::Injected(tool_host) => Some(tool_host.clone()),
                 ToolHostSource::LegacyDefaults => None,
+            },
+            if self.legacy_context_provider {
+                Arc::new(crate::context_provider::LegacyContextProvider::new(
+                    self.brain.clone(),
+                    working_dir.clone(),
+                ))
+            } else {
+                self.context_provider.clone()
             },
             cmd_rx,
             producer_tx.clone(),

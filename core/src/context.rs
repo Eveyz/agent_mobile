@@ -366,53 +366,16 @@ impl ContextEngine {
         self.stable_segment_names.push("tool_catalog".to_string());
         self.segments.insert("tool_catalog".to_string(), tools);
 
-        // Segment 5: ACTIVE MEMORY — core memory + recall results
-        let memory = ContextSegment::new(
-            "active_memory",
-            "Active Memory",
+        // Product-neutral dynamic context supplied by the host.
+        let dynamic = ContextSegment::new(
+            "dynamic_context",
+            "Dynamic Context",
             4,
             600,
             RefreshPolicy::PerTurn,
             Stability::Dynamic,
         );
-        self.segments.insert("active_memory".to_string(), memory);
-
-        // Segment 6: LOADED SKILLS — instructions are high priority, but still
-        // bounded so a large/malicious skill cannot consume the whole model window.
-        let skill_budget = ((self.max_tokens as f64 * 0.08) as usize).clamp(2_000, 16_000);
-        let skills = ContextSegment::new(
-            "loaded_skills",
-            "Loaded Skills",
-            6,
-            skill_budget,
-            RefreshPolicy::PerTurn,
-            Stability::Dynamic,
-        );
-        self.segments.insert("loaded_skills".to_string(), skills);
-
-        // Compact discovery index is isolated from active instructions so a
-        // large catalog cannot truncate the body of an activated skill.
-        let skill_catalog = ContextSegment::new(
-            "skill_catalog",
-            "Skill Catalog",
-            7,
-            1_000,
-            RefreshPolicy::PerTurn,
-            Stability::Dynamic,
-        );
-        self.segments
-            .insert("skill_catalog".to_string(), skill_catalog);
-
-        // EXECUTION PLAN — todo + task board
-        let plan = ContextSegment::new(
-            "execution_plan",
-            "Execution Plan",
-            5,
-            300,
-            RefreshPolicy::PerTurn,
-            Stability::Dynamic,
-        );
-        self.segments.insert("execution_plan".to_string(), plan);
+        self.segments.insert("dynamic_context".to_string(), dynamic);
     }
 
     // ── Segment setters ─────────────────────────────────────────────
@@ -457,29 +420,27 @@ impl ContextEngine {
     /// Update the ACTIVE MEMORY segment.
     /// Called each turn with core memory + recall results.
     pub fn set_active_memory(&mut self, text: &str) {
-        if let Some(seg) = self.segments.get_mut("active_memory") {
-            seg.set_content(text);
-        }
+        self.set_dynamic_context(text);
     }
 
     /// Update the LOADED SKILLS segment.
     /// Called when skills are loaded/unloaded.
     pub fn set_loaded_skills(&mut self, text: &str) {
-        if let Some(seg) = self.segments.get_mut("loaded_skills") {
-            seg.set_content(text);
-        }
+        self.set_dynamic_context(text);
     }
 
     pub fn set_skill_catalog(&mut self, text: &str) {
-        if let Some(seg) = self.segments.get_mut("skill_catalog") {
-            seg.set_content(text);
-        }
+        self.set_dynamic_context(text);
     }
 
     /// Update the EXECUTION PLAN segment (todo + task board).
     /// Called each turn.
     pub fn set_execution_plan(&mut self, text: &str) {
-        if let Some(seg) = self.segments.get_mut("execution_plan") {
+        self.set_dynamic_context(text);
+    }
+
+    pub fn set_dynamic_context(&mut self, text: &str) {
+        if let Some(seg) = self.segments.get_mut("dynamic_context") {
             seg.set_content(text);
         }
     }

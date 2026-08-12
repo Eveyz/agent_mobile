@@ -83,7 +83,7 @@ impl Run {
         }
 
         // Stage: Refresh
-        self.refresh_context_segments();
+        self.refresh_context_segments(turn_index).await;
         // Segments changed — publish usage so the ring matches the context the
         // model is about to see (before maybe_compact). Conversation messages
         // themselves are unchanged, so the model-window snapshot stays valid.
@@ -223,98 +223,6 @@ impl Run {
             });
             self.emit(RunEvent::TurnEnded { index: turn_index });
             self.hook_registry.lock().fire_turn_end(turn_index);
-
-            // Store in memory
-            let mut reflected_session_id = self.session_id.clone();
-            if let Some(ref mem) = self.brain.memory {
-                if self.brain.memory_mode() != crate::config::MemoryMode::Stateless {
-                    // Compute the embedding OUTSIDE the memory lock so other
-                    // memory operations are not blocked for the 10-50ms the
-                    // embedding model takes. The lock is then only held for
-                    // the lightweight I/O + index update.
-                    let model = { mem.lock().embedding_model().cloned() };
-                    let embedding =
-                        model.map(|model| model.embed_single(&text).unwrap_or_default());
-                    let m = mem.lock();
-                    let memory_session_id =
-                        self.session_id.as_deref().unwrap_or_else(|| m.session_id());
-                    reflected_session_id = Some(memory_session_id.to_string());
-                    let _ = m.store_conversation_for_session_precomputed(
-                        memory_session_id,
-                        "assistant",
-                        &text,
-                        embedding.as_deref(),
-                    );
-                }
-            }
-
-            // Feed to reflection daemon (non-blocking, Deep mode only)
-            if let Some(ref daemon) = self.brain.reflection_daemon {
-                if let Some(session_id) = reflected_session_id.as_deref() {
-                    daemon.notify_session(session_id);
-                }
-            }
-
-            // Consolidate memory in background (non-blocking, best-effort).
-            // Runs every 20 turns to amortize O(n²) cosine-similarity cost.
-            // Skipped in Stateless mode (no memory to consolidate).
-            // Clone the consolidator BEFORE acquiring the lock so the lock
-            // is held only briefly; the heavy CPU work runs lock-free.
-            if let Some(ref mem) = self.brain.memory {
-                let completed_turn = mem.lock().record_completed_turn();
-                if self.brain.memory_mode() != crate::config::MemoryMode::Stateless
-                    && completed_turn % 20 == 0
-                {
-                    let mem = mem.clone();
-                    self.join_set.spawn(async move {
-                        let consolidator = {
-                            let guard = mem.lock();
-                            guard.consolidator_clone()
-                        }; // lock released here — consolidate() runs without it
-                        // Run O(n²) dedup on tokio's blocking thread pool
-                        // so it doesn't tie up an async worker for seconds.
-                        let result =
-                            tokio::task::spawn_blocking(move || consolidator.consolidate())
-                                .await
-                                .unwrap_or_else(|e| {
-                                    Err(anyhow::anyhow!("consolidation panicked: {e}"))
-                                });
-                        if let Ok(report) = result {
-                            if report.deduped_recall > 0 || report.deduped_archival > 0 {
-                                tracing::info!(
-                                    deduped_recall = report.deduped_recall,
-                                    deduped_archival = report.deduped_archival,
-                                    "memory consolidated"
-                                );
-                            }
-                        }
-                    });
-                }
-
-                // Lifecycle: prune cold recall + promote to archival every 40 turns.
-                if self.brain.memory_mode() != crate::config::MemoryMode::Stateless
-                    && completed_turn % 40 == 0
-                {
-                    let mem = mem.clone();
-                    self.join_set.spawn(async move {
-                        let result = tokio::task::spawn_blocking(move || {
-                            let guard = mem.lock();
-                            guard.run_lifecycle()
-                        })
-                        .await
-                        .unwrap_or_else(|e| Err(anyhow::anyhow!("lifecycle panicked: {e}")));
-                        if let Ok(report) = result {
-                            if report.pruned > 0 || report.promoted > 0 {
-                                tracing::info!(
-                                    pruned = report.pruned,
-                                    promoted = report.promoted,
-                                    "memory lifecycle completed"
-                                );
-                            }
-                        }
-                    });
-                }
-            }
 
             // Process all steering messages accepted before this boundary.
             // Poll cmd_rx first so legacy command-channel steers are not
@@ -457,30 +365,11 @@ impl Run {
         }
 
         // Stage: Observe
-        let mut saw_abort = false;
-        let mut todo_write_failed = false;
-        let mut todo_write_ok = false;
-        let mut todo_write_forced = false;
-
         let mut required_tool_succeeded = false;
         for (call, outcome) in tool_calls.iter().zip(&tool_results) {
             let result = &outcome.content;
             let is_error = matches!(outcome.kind, agent_protocol::ToolOutcomeKind::Error);
             let aborted = matches!(outcome.kind, agent_protocol::ToolOutcomeKind::Cancelled);
-
-            if aborted {
-                saw_abort = true;
-            }
-
-            if call.function.name == "todo_write" {
-                if is_error {
-                    todo_write_failed = true;
-                } else {
-                    todo_write_ok = true;
-                    todo_write_forced = call.function.arguments.contains("\"force\":true")
-                        || call.function.arguments.contains("\"force\": true");
-                }
-            }
 
             if let Some(fact) = crate::runtime::execution::artifact_from_tool(
                 &call.function.name,
@@ -530,66 +419,9 @@ impl Run {
         }
         self.save_session_snapshot();
 
-        // Sync execution phase from todos after tool batch.
-        {
-            let list = self
-                .brain
-                .todo_lists
-                .active_list(self.session_id.as_deref());
-            if todo_write_ok {
-                self.execution.on_plan_written(&list, todo_write_forced);
-            } else {
-                self.execution.sync_from_todos(&list);
-            }
-
-            // All steps done → Verify (then Done on next successful Final).
-            if list.all_completed() {
-                use crate::runtime::execution::ExecutionPhase;
-                if self.execution.phase == ExecutionPhase::Execute {
-                    self.execution.phase = ExecutionPhase::Verify;
-                }
-                let _ = self
-                    .brain
-                    .todo_lists
-                    .finish_active_if_done(self.session_id.as_deref());
-            }
-
-            if saw_abort || todo_write_failed {
-                let step = self
-                    .execution
-                    .active_step_id
-                    .clone()
-                    .or_else(|| {
-                        self.brain
-                            .todo_lists
-                            .with_active_mut(self.session_id.as_deref(), |l| l.ensure_active_step())
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| "?".into());
-                let reason = if saw_abort {
-                    "The previous tool batch did not finish"
-                } else {
-                    "todo_write failed"
-                };
-                self.execution.set_resume_hint(format!(
-                    "{reason}. Plan unchanged (v{}). Continue step {step} with tools; \
-                     do NOT replan unless force=true is required.",
-                    self.execution.plan_version
-                ));
-            }
-        }
-
         // All tools completed normally — disarm the guards.
         for g in tool_guards.iter_mut() {
             g.complete();
-        }
-
-        // If any todo tool was called, push the current plans snapshot to the frontend.
-        let todo_changed = tool_calls
-            .iter()
-            .any(|c| matches!(c.function.name.as_str(), "todo_write" | "todo_update"));
-        if todo_changed {
-            self.emit_plans_updated();
         }
 
         self.emit(RunEvent::TurnEnded { index: turn_index });

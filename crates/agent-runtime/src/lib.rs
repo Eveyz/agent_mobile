@@ -7,9 +7,9 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use agent_protocol::{
-    ErrorCode, ModelRequest, ModelSettings, ModelStreamEvent, RuntimeError, ToolCall,
-    ToolCatalogContext, ToolDefinition, ToolInvocationContext, ToolOutcome, ToolProgress,
-    ToolSchedulingHint,
+    ContextRequest, DynamicContext, ErrorCode, ModelRequest, ModelSettings, ModelStreamEvent,
+    RuntimeError, ToolCall, ToolCatalogContext, ToolDefinition, ToolInvocationContext, ToolOutcome,
+    ToolProgress, ToolSchedulingHint,
 };
 use async_trait::async_trait;
 use futures::Stream;
@@ -91,5 +91,26 @@ impl ToolHost for EmptyToolHost {
             retryable: false,
             details: Default::default(),
         })
+    }
+}
+
+#[async_trait]
+pub trait ContextProvider: Send + Sync {
+    async fn dynamic_context(
+        &self,
+        request: ContextRequest,
+    ) -> Result<DynamicContext, RuntimeError>;
+}
+
+#[derive(Default)]
+pub struct EmptyContextProvider;
+
+#[async_trait]
+impl ContextProvider for EmptyContextProvider {
+    async fn dynamic_context(
+        &self,
+        _request: ContextRequest,
+    ) -> Result<DynamicContext, RuntimeError> {
+        Ok(DynamicContext::default())
     }
 }
