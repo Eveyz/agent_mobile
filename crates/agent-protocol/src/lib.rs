@@ -5,7 +5,12 @@
 //! this boundary.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
+
+pub type RunId = String;
+pub type SessionId = String;
+pub type PromptId = String;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -104,7 +109,7 @@ pub struct ImageAttachment {
     pub url: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     #[serde(
@@ -310,4 +315,210 @@ pub struct ToolResultRecord {
     pub tool_name: String,
     pub result: String,
     pub is_error: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunState {
+    #[default]
+    Created,
+    Running,
+    AwaitingApproval,
+    AwaitingInput,
+    Paused,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl RunState {
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
+    }
+
+    pub fn is_blocked(self) -> bool {
+        matches!(
+            self,
+            Self::AwaitingApproval | Self::AwaitingInput | Self::Paused
+        )
+    }
+
+    pub fn is_alive(self) -> bool {
+        !self.is_terminal()
+    }
+}
+
+impl fmt::Display for RunState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self {
+            Self::Created => "created",
+            Self::Running => "running",
+            Self::AwaitingApproval => "awaiting_approval",
+            Self::AwaitingInput => "awaiting_input",
+            Self::Paused => "paused",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+        };
+        f.write_str(state)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalChoice {
+    AllowOnce,
+    AllowRun,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RuntimeCommand {
+    Pause,
+    Resume,
+    Cancel,
+    Steer {
+        message: Message,
+    },
+    ResolveApproval {
+        prompt_id: PromptId,
+        choice: ApprovalChoice,
+    },
+    ResolveInput {
+        prompt_id: PromptId,
+        answer: serde_json::Value,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub prompt_id: PromptId,
+    pub tool_call: ToolCall,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InputRequest {
+    pub prompt_id: PromptId,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum RuntimeEvent {
+    RunStarted,
+    StateChanged {
+        from: RunState,
+        to: RunState,
+    },
+    TurnStarted {
+        index: usize,
+    },
+    ModelTextDelta {
+        message_id: String,
+        delta: String,
+    },
+    ModelReasoningDelta {
+        message_id: String,
+        delta: String,
+    },
+    MessageEnded {
+        message_id: String,
+        message: Message,
+    },
+    ToolStarted {
+        call: ToolCall,
+    },
+    ToolProgress {
+        call_id: String,
+        progress: serde_json::Value,
+    },
+    ToolEnded {
+        call_id: String,
+        result: ToolResultRecord,
+    },
+    ApprovalRequired {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        prompt_id: PromptId,
+        choice: ApprovalChoice,
+    },
+    InputRequired {
+        request: InputRequest,
+    },
+    InputResolved {
+        prompt_id: PromptId,
+    },
+    ContextCompacted {
+        summary: String,
+        tokens_before: usize,
+        tokens_after: usize,
+    },
+    CheckpointUpdated,
+    RunCompleted {
+        final_message: Message,
+    },
+    RunCancelled {
+        reason: String,
+    },
+    RunFailed {
+        error: RuntimeError,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventDurability {
+    Transient,
+    Durable,
+}
+
+impl RuntimeEvent {
+    pub fn durability(&self) -> EventDurability {
+        match self {
+            Self::ModelTextDelta { .. }
+            | Self::ModelReasoningDelta { .. }
+            | Self::ToolProgress { .. } => EventDurability::Transient,
+            _ => EventDurability::Durable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub sequence: u64,
+    pub event_id: String,
+    pub run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(flatten)]
+    pub event: RuntimeEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    Configuration,
+    ModelTransport,
+    ToolExecution,
+    Context,
+    Cancelled,
+    Protocol,
+    Internal,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeError {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub details: BTreeMap<String, serde_json::Value>,
 }

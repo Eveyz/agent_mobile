@@ -1,6 +1,7 @@
 use agent_protocol::{
-    FunctionCall, Message, ModelStreamEvent, ToolCall, ToolDefinition, ToolExecutionMode,
-    ToolResultRecord,
+    ApprovalChoice, ErrorCode, EventDurability, EventEnvelope, FunctionCall, Message,
+    ModelStreamEvent, RunState, RuntimeCommand, RuntimeError, RuntimeEvent, ToolCall,
+    ToolDefinition, ToolExecutionMode, ToolResultRecord,
 };
 
 fn assert_serializable<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
@@ -13,6 +14,62 @@ fn public_protocol_types_are_serializable() {
     assert_serializable::<ToolResultRecord>();
     assert_serializable::<ModelStreamEvent>();
     assert_serializable::<ToolExecutionMode>();
+    assert_serializable::<RuntimeCommand>();
+    assert_serializable::<RuntimeEvent>();
+    assert_serializable::<EventEnvelope>();
+    assert_serializable::<RunState>();
+    assert_serializable::<RuntimeError>();
+}
+
+#[test]
+fn runtime_errors_use_stable_typed_codes() {
+    let error = RuntimeError {
+        code: ErrorCode::ModelTransport,
+        message: "stream interrupted".into(),
+        retryable: true,
+        details: Default::default(),
+    };
+
+    let value = serde_json::to_value(error).unwrap();
+    assert_eq!(value["code"], "model_transport");
+    assert_eq!(value["retryable"], true);
+}
+
+#[test]
+fn events_classify_transient_and_durable_output() {
+    let delta = RuntimeEvent::ModelTextDelta {
+        message_id: "message-1".into(),
+        delta: "hel".into(),
+    };
+    let completed = RuntimeEvent::RunCompleted {
+        final_message: Message::assistant("hello"),
+    };
+
+    assert_eq!(delta.durability(), EventDurability::Transient);
+    assert_eq!(completed.durability(), EventDurability::Durable);
+}
+
+#[test]
+fn commands_cover_runtime_control_without_product_concepts() {
+    let commands = [
+        RuntimeCommand::Steer {
+            message: Message::user("change course"),
+        },
+        RuntimeCommand::Cancel,
+        RuntimeCommand::ResolveApproval {
+            prompt_id: "approval-1".into(),
+            choice: ApprovalChoice::AllowOnce,
+        },
+        RuntimeCommand::ResolveInput {
+            prompt_id: "input-1".into(),
+            answer: serde_json::json!({"choice": "yes"}),
+        },
+    ];
+
+    for command in commands {
+        let json = serde_json::to_value(command).unwrap();
+        assert!(json.get("type").is_some());
+    }
 }
 
 #[test]

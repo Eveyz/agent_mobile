@@ -1,4 +1,4 @@
-use agent_protocol::{FunctionCall, Message, Role, ToolCall};
+use agent_protocol::{FunctionCall, Message, Role, RunState, ToolCall};
 
 #[test]
 fn legacy_core_reexports_are_the_same_protocol_types() {
@@ -17,4 +17,7 @@ fn legacy_core_reexports_are_the_same_protocol_types() {
 
     let message: agent_core::Message = Message::user("hello");
     assert_eq!(message.role, Role::User);
+
+    let state: agent_core::RunState = RunState::Running;
+    assert!(state.is_alive());
 }

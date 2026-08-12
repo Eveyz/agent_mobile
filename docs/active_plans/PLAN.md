@@ -25,7 +25,9 @@ artifact storage, provider configuration, or device-specific tools.
 - [ ] Establish formatting, lint, and test CI.
 - [ ] Add public main-loop contract coverage.
 - [x] Extract serializable protocol data with legacy re-exports.
-- [ ] Introduce typed public errors and opaque `ArtifactRef`.
+- [x] Add the stable runtime command/event/state protocol.
+- [x] Introduce typed public errors.
+- [ ] Introduce opaque `ArtifactRef`.
 
 ## Required checks
 
