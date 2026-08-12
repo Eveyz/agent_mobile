@@ -9,6 +9,9 @@ The extraction was performed seam-first:
 5. Move the provider wire implementation to `agent-provider-openai`.
 6. Remove the legacy product, coding tools, persistence, and background
    surfaces once they became leaves.
+7. Add mobile cross-compilation, dependency-purity gates, and offline examples.
+8. Compose optional Supabase/outbox and Flutter C-ABI adapters outside the
+   runtime.
 
 The removed sources remain available at the `legacy-baseline` tag. New product
 features should compose the runtime from outside:

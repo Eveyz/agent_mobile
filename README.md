@@ -28,6 +28,8 @@ loop.
 | `agent-runtime` | Provider-neutral main loop and injected seams |
 | `agent-provider-openai` | OpenAI-compatible HTTP/SSE transport |
 | `agent-runtime-testkit` | Scripted model, fake tools/context, contract assertions |
+| `agent-cloud-supabase` | Optional host-side durable events/checkpoints/artifacts/outbox |
+| `agent-flutter-binding` | Stable C ABI and JSON boundary for Dart FFI |
 
 The runtime has no default model, tools, filesystem, database, process, or
 environment configuration. A host supplies `ModelTransport`, `ToolHost`,

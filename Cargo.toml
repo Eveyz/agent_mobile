@@ -3,6 +3,8 @@ members = [
     "crates/agent-protocol",
     "crates/agent-runtime",
     "crates/agent-provider-openai",
-    "crates/agent-runtime-testkit"
+    "crates/agent-runtime-testkit",
+    "crates/agent-cloud-supabase",
+    "bindings/flutter",
 ]
 resolver = "2"

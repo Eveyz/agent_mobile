@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use agent_protocol::{
     ApprovalChoice, ErrorCode, FunctionSchema, InputRequest, Message, ModelRequest, ModelSettings,
     ModelStreamEvent, RunState, RuntimeCommand, RuntimeError, RuntimeEvent, StartRunRequest,
-    ToolCall, ToolCapability, ToolDefinition, ToolOutcome,
+    ToolCall, ToolCapability, ToolCatalogContext, ToolDefinition, ToolExecutionMode,
+    ToolInvocationContext, ToolOutcome, ToolProgress,
 };
 use agent_runtime::{
-    AgentRuntime, ModelStream, ModelTransport, PolicyDecision, RuntimeConfig, ToolPolicy,
+    AgentRuntime, ModelStream, ModelTransport, PolicyDecision, RuntimeConfig, ToolHost, ToolPolicy,
 };
 use agent_runtime_testkit::{
     EventCollector, FakeToolHost, InMemoryContextProvider, ScriptedModel, error,
@@ -425,4 +426,254 @@ async fn resume_keeps_transcript_and_sequence_continuous() {
         .err()
         .expect("terminal snapshots must not resume");
     assert_eq!(error.code, ErrorCode::Protocol);
+}
+
+#[derive(Clone)]
+struct ConcurrencyToolHost {
+    active: Arc<AtomicUsize>,
+    maximum: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ToolHost for ConcurrencyToolHost {
+    async fn catalog(
+        &self,
+        _context: ToolCatalogContext,
+    ) -> Result<Vec<ToolDefinition>, RuntimeError> {
+        Ok(["first", "second"]
+            .into_iter()
+            .map(|name| ToolDefinition {
+                tool_type: "function".into(),
+                function: FunctionSchema {
+                    name: name.into(),
+                    description: name.into(),
+                    parameters: serde_json::json!({}),
+                },
+                capabilities: vec![ToolCapability::Read],
+            })
+            .collect())
+    }
+
+    async fn invoke(
+        &self,
+        call: ToolCall,
+        context: ToolInvocationContext,
+    ) -> Result<ToolOutcome, RuntimeError> {
+        self.invoke_with_progress(call, context, Arc::new(|_| {}))
+            .await
+    }
+
+    async fn invoke_with_progress(
+        &self,
+        call: ToolCall,
+        _context: ToolInvocationContext,
+        progress: Arc<dyn Fn(ToolProgress) + Send + Sync>,
+    ) -> Result<ToolOutcome, RuntimeError> {
+        let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+        self.maximum.fetch_max(active, Ordering::SeqCst);
+        progress(ToolProgress {
+            content: Some(format!("{} started", call.function.name)),
+            ..ToolProgress::default()
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        self.active.fetch_sub(1, Ordering::SeqCst);
+        Ok(ToolOutcome {
+            content: call.function.name,
+            ..ToolOutcome::default()
+        })
+    }
+}
+
+fn two_tool_turn() -> Vec<ModelStreamEvent> {
+    vec![
+        ModelStreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call-a".into()),
+            function_name: Some("first".into()),
+            arguments_delta: Some("{}".into()),
+        },
+        ModelStreamEvent::ToolCallDelta {
+            index: 1,
+            id: Some("call-b".into()),
+            function_name: Some("second".into()),
+            arguments_delta: Some("{}".into()),
+        },
+        ModelStreamEvent::Done,
+    ]
+}
+
+async fn execution_mode_case(
+    mode: ToolExecutionMode,
+) -> (usize, Vec<agent_protocol::EventEnvelope>) {
+    let model = ScriptedModel::new([
+        two_tool_turn(),
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Done,
+        ],
+    ]);
+    let maximum = Arc::new(AtomicUsize::new(0));
+    let tools = ConcurrencyToolHost {
+        active: Arc::new(AtomicUsize::new(0)),
+        maximum: maximum.clone(),
+    };
+    let mut runtime_config = config();
+    runtime_config.tool_execution_mode = mode;
+    let runtime = AgentRuntime::builder()
+        .model(model)
+        .tools(tools)
+        .config(runtime_config)
+        .build()
+        .unwrap();
+    let run = runtime.start(request("use both")).await.unwrap();
+    let mut receiver = run.subscribe();
+    let events = EventCollector::until_terminal(&mut receiver).await;
+    (maximum.load(Ordering::SeqCst), events)
+}
+
+#[tokio::test]
+async fn tool_execution_mode_controls_concurrency_and_emits_progress() {
+    let (parallelism, parallel_events) = execution_mode_case(ToolExecutionMode::Parallel).await;
+    assert_eq!(parallelism, 2);
+    assert_eq!(
+        parallel_events
+            .iter()
+            .filter(|event| matches!(event.event, RuntimeEvent::ToolProgress { .. }))
+            .count(),
+        2
+    );
+
+    let (parallelism, _) = execution_mode_case(ToolExecutionMode::Sequential).await;
+    assert_eq!(parallelism, 1);
+}
+
+#[tokio::test]
+async fn resume_rehydrates_pending_approval_before_tool_execution() {
+    let first_tools = FakeToolHost::new(vec![tool_definition()]).outcome(
+        "lookup",
+        ToolOutcome {
+            content: "ok".into(),
+            ..ToolOutcome::default()
+        },
+    );
+    let first_runtime = AgentRuntime::builder()
+        .model(ScriptedModel::new([tool_turn()]))
+        .tools(first_tools.clone())
+        .policy(AskPolicy)
+        .config(config())
+        .build()
+        .unwrap();
+    let first = first_runtime.start(request("approve")).await.unwrap();
+    let mut receiver = first.subscribe();
+    loop {
+        if matches!(
+            receiver.recv().await.unwrap().event,
+            RuntimeEvent::ApprovalRequired { .. }
+        ) {
+            break;
+        }
+    }
+    let snapshot = first.snapshot().await.unwrap();
+    first.cancel();
+    assert!(first_tools.calls().is_empty());
+
+    let resumed_tools = FakeToolHost::new(vec![tool_definition()]).outcome(
+        "lookup",
+        ToolOutcome {
+            content: "ok".into(),
+            ..ToolOutcome::default()
+        },
+    );
+    let resumed_runtime = AgentRuntime::builder()
+        .model(ScriptedModel::new([vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Done,
+        ]]))
+        .tools(resumed_tools.clone())
+        .policy(AskPolicy)
+        .config(config())
+        .build()
+        .unwrap();
+    let resumed = resumed_runtime
+        .resume(snapshot, Message::user("continue"), BTreeMap::new())
+        .await
+        .unwrap();
+    let mut receiver = resumed.subscribe();
+    let prompt_id = loop {
+        if let RuntimeEvent::ApprovalRequired { request } = receiver.recv().await.unwrap().event {
+            break request.prompt_id;
+        }
+    };
+    resumed
+        .command(RuntimeCommand::ResolveApproval {
+            prompt_id,
+            choice: ApprovalChoice::AllowOnce,
+        })
+        .unwrap();
+    EventCollector::until_terminal(&mut receiver).await;
+    assert_eq!(resumed_tools.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn resume_pending_input_does_not_repeat_completed_tool_side_effects() {
+    let first_tools = FakeToolHost::new(vec![tool_definition()]).outcome(
+        "lookup",
+        ToolOutcome {
+            input_request: Some(InputRequest {
+                prompt_id: "question-resume".into(),
+                prompt: "Which?".into(),
+                schema: None,
+            }),
+            ..ToolOutcome::default()
+        },
+    );
+    let first_runtime = AgentRuntime::builder()
+        .model(ScriptedModel::new([tool_turn()]))
+        .tools(first_tools.clone())
+        .config(config())
+        .build()
+        .unwrap();
+    let first = first_runtime.start(request("ask")).await.unwrap();
+    let mut receiver = first.subscribe();
+    loop {
+        if matches!(
+            receiver.recv().await.unwrap().event,
+            RuntimeEvent::InputRequired { .. }
+        ) {
+            break;
+        }
+    }
+    let snapshot = first.snapshot().await.unwrap();
+    first.cancel();
+    assert_eq!(first_tools.calls().len(), 1);
+
+    let resumed_tools = FakeToolHost::new(vec![tool_definition()]);
+    let resumed_runtime = AgentRuntime::builder()
+        .model(ScriptedModel::new([vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Done,
+        ]]))
+        .tools(resumed_tools.clone())
+        .config(config())
+        .build()
+        .unwrap();
+    let resumed = resumed_runtime
+        .resume(snapshot, Message::user("continue"), BTreeMap::new())
+        .await
+        .unwrap();
+    let mut receiver = resumed.subscribe();
+    loop {
+        let event = receiver.recv().await.unwrap();
+        if matches!(event.event, RuntimeEvent::InputRequired { .. }) {
+            break;
+        }
+    }
+    resumed
+        .command(RuntimeCommand::ResolveInput {
+            prompt_id: "question-resume".into(),
+            answer: serde_json::json!("A"),
+        })
+        .unwrap();
+    EventCollector::until_terminal(&mut receiver).await;
+    assert!(resumed_tools.calls().is_empty());
 }

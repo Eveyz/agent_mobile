@@ -1,0 +1,20 @@
+[package]
+name = "agent-cloud-supabase"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side Supabase event, checkpoint, artifact, and outbox adapter"
+license = "MIT"
+
+[dependencies]
+agent-protocol = { path = "../agent-protocol" }
+async-trait = "0.1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints.rust]
+unsafe_code = "forbid"

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -7,7 +8,8 @@ use agent_protocol::{
     ApprovalChoice, ApprovalRequest, ContextRequest, ErrorCode, EventEnvelope, FunctionCall,
     Message, ModelRequest, ModelSettings, ModelStreamEvent, RunSnapshot, RunState, RuntimeCommand,
     RuntimeError, RuntimeEvent, StartRunRequest, ToolCall, ToolCatalogContext, ToolDefinition,
-    ToolInvocationContext, ToolOutcome, ToolOutcomeKind, ToolResultRecord,
+    ToolExecutionMode, ToolInvocationContext, ToolOutcome, ToolOutcomeKind, ToolProgress,
+    ToolResultRecord, ToolSchedulingHint,
 };
 use futures::StreamExt;
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -56,6 +58,7 @@ pub struct RuntimeConfig {
     pub model: ModelSettings,
     pub model_retries: usize,
     pub tool_timeout: Duration,
+    pub tool_execution_mode: ToolExecutionMode,
     pub compaction_threshold: f32,
     pub retain_recent_messages: usize,
 }
@@ -68,6 +71,7 @@ impl RuntimeConfig {
             model,
             model_retries: 2,
             tool_timeout: Duration::from_secs(120),
+            tool_execution_mode: ToolExecutionMode::Parallel,
             compaction_threshold: 0.85,
             retain_recent_messages: 12,
         }
@@ -163,6 +167,7 @@ impl AgentRuntime {
         let cancellation = CancellationToken::new();
         let (commands, command_rx) = mpsc::unbounded_channel();
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let initial_events = events.subscribe();
         let next_sequence = Arc::new(AtomicU64::new(sequence));
 
         let worker = Worker {
@@ -191,6 +196,7 @@ impl AgentRuntime {
                 session_id,
                 commands,
                 events,
+                initial_events: StdMutex::new(Some(initial_events)),
                 snapshot,
                 cancellation,
             }),
@@ -310,6 +316,7 @@ struct RunHandleInner {
     session_id: Option<String>,
     commands: mpsc::UnboundedSender<RuntimeCommand>,
     events: broadcast::Sender<EventEnvelope>,
+    initial_events: StdMutex<Option<broadcast::Receiver<EventEnvelope>>>,
     snapshot: Arc<RwLock<RunSnapshot>>,
     cancellation: CancellationToken,
 }
@@ -335,7 +342,12 @@ impl RunHandle {
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
-        self.inner.events.subscribe()
+        self.inner
+            .initial_events
+            .lock()
+            .expect("initial event receiver poisoned")
+            .take()
+            .unwrap_or_else(|| self.inner.events.subscribe())
     }
 
     pub fn command(&self, command: RuntimeCommand) -> Result<(), RuntimeError> {
@@ -391,19 +403,29 @@ enum TurnControl {
 
 impl Worker {
     async fn run(mut self) {
-        if self.snapshot.read().await.pending_approval.is_some()
-            || self.snapshot.read().await.pending_input.is_some()
-            || !self.snapshot.read().await.pending_tools.is_empty()
-        {
-            self.failed(runtime_error(
-                ErrorCode::Protocol,
-                "this checkpoint contains in-flight interaction state that cannot be resumed safely",
-                false,
-            )).await;
-            return;
-        }
         self.transition(RunState::Running).await;
         self.emit(RuntimeEvent::RunStarted).await;
+        let pending_tools = self.snapshot.read().await.pending_tools.clone();
+        if !pending_tools.is_empty() {
+            let catalog = match self
+                .dependencies
+                .tools
+                .catalog(ToolCatalogContext {
+                    metadata: self.metadata.clone(),
+                })
+                .await
+            {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    self.failed(error).await;
+                    return;
+                }
+            };
+            if let Err(error) = self.execute_tools(pending_tools, &catalog).await {
+                self.failed(error).await;
+                return;
+            }
+        }
         if let Some(input) = self.input.take() {
             self.push_message(input);
         }
@@ -603,15 +625,45 @@ impl Worker {
     ) -> Result<(), RuntimeError> {
         self.snapshot.write().await.pending_tools = calls.clone();
         self.checkpoint().await;
-        for call in calls {
-            if self.cancellation.is_cancelled() {
-                return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false));
-            }
+        let mut decisions = Vec::with_capacity(calls.len());
+        let pending_approval = self.snapshot.read().await.pending_approval.clone();
+        for call in &calls {
             let capabilities = catalog
                 .iter()
                 .find(|definition| definition.function.name == call.function.name)
                 .map_or(&[][..], |definition| definition.capabilities.as_slice());
-            match self.dependencies.policy.evaluate(&call, capabilities) {
+            decisions.push(
+                if pending_approval
+                    .as_ref()
+                    .is_some_and(|request| request.tool_call.id == call.id)
+                {
+                    PolicyDecision::Ask {
+                        reason: pending_approval
+                            .as_ref()
+                            .expect("checked above")
+                            .reason
+                            .clone(),
+                    }
+                } else {
+                    self.dependencies.policy.evaluate(call, capabilities)
+                },
+            );
+        }
+        let can_parallelize = self.dependencies.config.tool_execution_mode
+            == ToolExecutionMode::Parallel
+            && !decisions
+                .iter()
+                .any(|decision| matches!(decision, PolicyDecision::Ask { .. }))
+            && self.snapshot.read().await.pending_tool_outcomes.is_empty()
+            && self.hints_are_parallel_safe(&calls, &decisions).await?;
+        if can_parallelize {
+            return self.execute_tools_parallel(calls, decisions).await;
+        }
+        for (call, decision) in calls.into_iter().zip(decisions) {
+            if self.cancellation.is_cancelled() {
+                return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false));
+            }
+            match decision {
                 PolicyDecision::Allow => {}
                 PolicyDecision::Deny { reason } => {
                     self.record_tool_outcome(
@@ -640,48 +692,185 @@ impl Worker {
                     }
                 }
             }
-            self.emit(RuntimeEvent::ToolStarted { call: call.clone() })
-                .await;
-            let context = ToolInvocationContext {
-                run_id: Some(self.run_id.clone()),
-                session_id: self.session_id.clone(),
-                metadata: self.metadata.clone(),
-            };
-            let invocation = self.dependencies.tools.invoke(call.clone(), context);
-            let mut outcome = tokio::select! {
-                _ = self.cancellation.cancelled() => ToolOutcome {
-                    kind: ToolOutcomeKind::Cancelled,
-                    content: "tool execution cancelled".into(),
-                    ..ToolOutcome::default()
-                },
-                result = tokio::time::timeout(self.dependencies.config.tool_timeout, invocation) => {
-                    match result {
-                        Ok(Ok(outcome)) => outcome,
-                        Ok(Err(error)) => ToolOutcome {
-                            kind: ToolOutcomeKind::Error,
-                            content: error.to_string(),
-                            ..ToolOutcome::default()
-                        },
-                        Err(_) => ToolOutcome {
-                            kind: ToolOutcomeKind::Error,
-                            content: "tool execution timed out".into(),
-                            ..ToolOutcome::default()
-                        },
-                    }
-                }
-            };
-            if let Some(request) = outcome.input_request.take() {
-                let answer = self.await_input(request).await?;
+            let saved_outcome = self
+                .snapshot
+                .read()
+                .await
+                .pending_tool_outcomes
+                .get(&call.id)
+                .cloned();
+            let outcome = if let Some(outcome) = saved_outcome {
                 outcome
-                    .metadata
-                    .insert("input_answer".into(), answer.clone());
-                if outcome.content.is_empty() {
-                    outcome.content = answer.to_string();
-                }
-            }
-            self.record_tool_outcome(call, outcome).await;
+            } else {
+                self.emit(RuntimeEvent::ToolStarted { call: call.clone() })
+                    .await;
+                self.invoke_tool(call.clone()).await
+            };
+            self.finish_tool_outcome(call, outcome).await?;
         }
         Ok(())
+    }
+
+    async fn execute_tools_parallel(
+        &mut self,
+        calls: Vec<ToolCall>,
+        decisions: Vec<PolicyDecision>,
+    ) -> Result<(), RuntimeError> {
+        let mut invocations = Vec::new();
+        for (call, decision) in calls.into_iter().zip(decisions) {
+            match decision {
+                PolicyDecision::Deny { reason } => {
+                    self.record_tool_outcome(
+                        call,
+                        ToolOutcome {
+                            kind: ToolOutcomeKind::Error,
+                            content: reason,
+                            ..ToolOutcome::default()
+                        },
+                    )
+                    .await
+                }
+                PolicyDecision::Allow => {
+                    self.emit(RuntimeEvent::ToolStarted { call: call.clone() })
+                        .await;
+                    invocations.push(call);
+                }
+                PolicyDecision::Ask { .. } => unreachable!("approval batches are sequential"),
+            }
+        }
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+        let futures = invocations
+            .iter()
+            .cloned()
+            .map(|call| {
+                invoke_tool_raw(
+                    self.dependencies.tools.clone(),
+                    self.tool_context(),
+                    call,
+                    self.dependencies.config.tool_timeout,
+                    self.cancellation.clone(),
+                    progress_tx.clone(),
+                )
+            })
+            .collect::<Vec<_>>();
+        drop(progress_tx);
+        let joined = futures::future::join_all(futures);
+        tokio::pin!(joined);
+        let outcomes = loop {
+            tokio::select! {
+                outcomes = &mut joined => break outcomes,
+                progress = progress_rx.recv() => if let Some((call_id, progress)) = progress {
+                    self.emit_tool_progress(call_id, progress).await;
+                },
+            }
+        };
+        while let Ok((call_id, progress)) = progress_rx.try_recv() {
+            self.emit_tool_progress(call_id, progress).await;
+        }
+        {
+            let mut snapshot = self.snapshot.write().await;
+            for (call, outcome) in invocations.iter().zip(&outcomes) {
+                snapshot
+                    .pending_tool_outcomes
+                    .insert(call.id.clone(), outcome.clone());
+            }
+        }
+        self.checkpoint().await;
+        for (call, outcome) in invocations.into_iter().zip(outcomes) {
+            self.finish_tool_outcome(call, outcome).await?;
+        }
+        Ok(())
+    }
+
+    async fn finish_tool_outcome(
+        &mut self,
+        call: ToolCall,
+        mut outcome: ToolOutcome,
+    ) -> Result<(), RuntimeError> {
+        if let Some(request) = outcome.input_request.take() {
+            let mut saved = outcome.clone();
+            saved.input_request = Some(request.clone());
+            self.snapshot
+                .write()
+                .await
+                .pending_tool_outcomes
+                .insert(call.id.clone(), saved);
+            self.checkpoint().await;
+            let answer = self.await_input(request).await?;
+            self.snapshot
+                .write()
+                .await
+                .pending_tool_outcomes
+                .remove(&call.id);
+            outcome
+                .metadata
+                .insert("input_answer".into(), answer.clone());
+            if outcome.content.is_empty() {
+                outcome.content = answer.to_string();
+            }
+        }
+        self.record_tool_outcome(call, outcome).await;
+        Ok(())
+    }
+
+    async fn invoke_tool(&mut self, call: ToolCall) -> ToolOutcome {
+        let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
+        let invocation = invoke_tool_raw(
+            self.dependencies.tools.clone(),
+            self.tool_context(),
+            call,
+            self.dependencies.config.tool_timeout,
+            self.cancellation.clone(),
+            progress_tx,
+        );
+        tokio::pin!(invocation);
+        loop {
+            tokio::select! {
+                outcome = &mut invocation => return outcome,
+                progress = progress_rx.recv() => if let Some((call_id, progress)) = progress {
+                    self.emit_tool_progress(call_id, progress).await;
+                },
+            }
+        }
+    }
+
+    fn tool_context(&self) -> ToolInvocationContext {
+        ToolInvocationContext {
+            run_id: Some(self.run_id.clone()),
+            session_id: self.session_id.clone(),
+            metadata: self.metadata.clone(),
+        }
+    }
+
+    async fn emit_tool_progress(&self, call_id: String, progress: ToolProgress) {
+        self.emit(RuntimeEvent::ToolProgress {
+            call_id,
+            progress: serde_json::to_value(progress).unwrap_or_default(),
+        })
+        .await;
+    }
+
+    async fn hints_are_parallel_safe(
+        &self,
+        calls: &[ToolCall],
+        decisions: &[PolicyDecision],
+    ) -> Result<bool, RuntimeError> {
+        let mut hints = Vec::new();
+        for (call, decision) in calls.iter().zip(decisions) {
+            if matches!(decision, PolicyDecision::Allow) {
+                hints.push(
+                    self.dependencies
+                        .tools
+                        .scheduling_hint(call, &self.tool_context())
+                        .await?,
+                );
+            }
+        }
+        Ok(!hints.iter().enumerate().any(|(index, left)| {
+            hints[index + 1..]
+                .iter()
+                .any(|right| scheduling_conflict(left, right))
+        }))
     }
 
     async fn record_tool_outcome(&mut self, call: ToolCall, outcome: ToolOutcome) {
@@ -704,6 +893,11 @@ impl Worker {
             .await
             .pending_tools
             .retain(|pending| pending.id != call.id);
+        self.snapshot
+            .write()
+            .await
+            .pending_tool_outcomes
+            .remove(&call.id);
         self.checkpoint().await;
         self.emit(RuntimeEvent::ToolEnded {
             call_id: call.id,
@@ -717,15 +911,19 @@ impl Worker {
         call: ToolCall,
         reason: String,
     ) -> Result<bool, RuntimeError> {
-        let prompt_id = self.dependencies.ids.next_id("approval");
-        let request = ApprovalRequest {
-            prompt_id: prompt_id.clone(),
-            tool_call: call,
-            reason,
-            metadata: BTreeMap::new(),
-        };
+        let existing = self.snapshot.read().await.pending_approval.clone();
+        let request = existing
+            .filter(|request| request.tool_call.id == call.id)
+            .unwrap_or_else(|| ApprovalRequest {
+                prompt_id: self.dependencies.ids.next_id("approval"),
+                tool_call: call,
+                reason,
+                metadata: BTreeMap::new(),
+            });
+        let prompt_id = request.prompt_id.clone();
         self.transition(RunState::AwaitingApproval).await;
         self.snapshot.write().await.pending_approval = Some(request.clone());
+        self.checkpoint().await;
         self.emit(RuntimeEvent::ApprovalRequired { request }).await;
         loop {
             tokio::select! {
@@ -733,6 +931,7 @@ impl Worker {
                 command = self.command_rx.recv() => match command {
                     Some(RuntimeCommand::ResolveApproval { prompt_id: resolved, choice }) if resolved == prompt_id => {
                         self.snapshot.write().await.pending_approval = None;
+                        self.checkpoint().await;
                         self.emit(RuntimeEvent::ApprovalResolved { prompt_id, choice: choice.clone() }).await;
                         self.transition(RunState::Running).await;
                         return Ok(matches!(choice, ApprovalChoice::AllowOnce | ApprovalChoice::AllowRun));
@@ -767,12 +966,16 @@ impl Worker {
         &mut self,
         mut request: agent_protocol::InputRequest,
     ) -> Result<serde_json::Value, RuntimeError> {
+        if let Some(existing) = self.snapshot.read().await.pending_input.clone() {
+            request = existing;
+        }
         if request.prompt_id.is_empty() {
             request.prompt_id = self.dependencies.ids.next_id("input");
         }
         let prompt_id = request.prompt_id.clone();
         self.transition(RunState::AwaitingInput).await;
         self.snapshot.write().await.pending_input = Some(request.clone());
+        self.checkpoint().await;
         self.emit(RuntimeEvent::InputRequired { request }).await;
         loop {
             tokio::select! {
@@ -780,6 +983,7 @@ impl Worker {
                 command = self.command_rx.recv() => match command {
                     Some(RuntimeCommand::ResolveInput { prompt_id: resolved, answer }) if resolved == prompt_id => {
                         self.snapshot.write().await.pending_input = None;
+                        self.checkpoint().await;
                         self.emit(RuntimeEvent::InputResolved { prompt_id }).await;
                         self.transition(RunState::Running).await;
                         return Ok(answer);
@@ -924,6 +1128,48 @@ impl Worker {
         self.checkpoint().await;
         self.emit(RuntimeEvent::RunFailed { error }).await;
     }
+}
+
+async fn invoke_tool_raw(
+    tools: Arc<dyn ToolHost>,
+    context: ToolInvocationContext,
+    call: ToolCall,
+    timeout: Duration,
+    cancellation: CancellationToken,
+    progress_tx: mpsc::UnboundedSender<(String, ToolProgress)>,
+) -> ToolOutcome {
+    let call_id = call.id.clone();
+    let progress = Arc::new(move |progress| {
+        let _ = progress_tx.send((call_id.clone(), progress));
+    });
+    let invocation = tools.invoke_with_progress(call, context, progress);
+    tokio::select! {
+        _ = cancellation.cancelled() => ToolOutcome {
+            kind: ToolOutcomeKind::Cancelled,
+            content: "tool execution cancelled".into(),
+            ..ToolOutcome::default()
+        },
+        result = tokio::time::timeout(timeout, invocation) => match result {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => ToolOutcome {
+                kind: ToolOutcomeKind::Error,
+                content: error.to_string(),
+                ..ToolOutcome::default()
+            },
+            Err(_) => ToolOutcome {
+                kind: ToolOutcomeKind::Error,
+                content: "tool execution timed out".into(),
+                ..ToolOutcome::default()
+            },
+        }
+    }
+}
+
+fn scheduling_conflict(left: &ToolSchedulingHint, right: &ToolSchedulingHint) -> bool {
+    left.writes
+        .iter()
+        .any(|key| right.writes.contains(key) || right.reads.contains(key))
+        || right.writes.iter().any(|key| left.reads.contains(key))
 }
 
 fn runtime_error(code: ErrorCode, message: impl Into<String>, retryable: bool) -> RuntimeError {

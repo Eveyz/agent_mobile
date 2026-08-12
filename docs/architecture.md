@@ -29,9 +29,21 @@ flowchart TB
 event subscription, commands, cancellation, identity, and snapshot access.
 Dropping the last handle cancels its worker.
 
+Tool batches run in the host-selected sequential or parallel mode. Parallel
+execution is limited by opaque read/write keys returned by `ToolHost`; the
+runtime never interprets paths, commands, or device resources. Pending
+approval, clarification, and completed tool outcomes are checkpointed so a
+restart can resume without repeating tool side effects.
+
 ## Persistence boundary
 
 A coordinator should persist durable events by `(run_id, sequence)` and save a
 snapshot when it sees `CheckpointUpdated`. Token deltas and other transient
 progress must never wait for network or disk writes. A terminal event is
 emitted only after the final checkpoint.
+
+`agent-cloud-supabase` provides an optional crash-durable file outbox and a
+REST composition layer. Its project key and user access token are separate so
+mobile clients preserve RLS identity; service-role credentials never belong in
+a client. Terminal event and checkpoint finalization share one idempotent
+operation.

@@ -530,6 +530,10 @@ pub struct RunSnapshot {
     pub pending_input: Option<InputRequest>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_tools: Vec<ToolCall>,
+    /// Completed tool invocations waiting for host clarification. Keyed by
+    /// tool call ID so resume never repeats their side effects.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_tool_outcomes: BTreeMap<String, ToolOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub steering_queue: Vec<Message>,
     #[serde(default)]
