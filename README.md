@@ -1,6 +1,14 @@
 # Agverse
 
-**Agverse** is a Rust-native AI coding agent: one shared runtime, four surfaces.
+**Agverse** is the legacy source baseline for extracting a pure Rust agent runtime.
+
+This repository is undergoing an extraction/refactor: the target runtime is a
+library that can be embedded in iOS, Android, desktop, or server hosts. It is
+not the next product release of the original desktop/CLI/TUI/gateway codebase.
+The untouched source point is recorded by the `legacy-baseline` Git tag.
+
+The legacy product currently remains available while stable runtime seams are
+introduced ahead of deleting product-specific modules.
 
 | Surface | Binary / app | What it is |
 | -------- | ------------ | ---------- |

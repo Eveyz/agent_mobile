@@ -1,7 +1,7 @@
-use std::time::Duration;
-use std::io::Cursor;
 use anyhow::{Result, bail};
 use reqwest::header;
+use std::io::Cursor;
+use std::time::Duration;
 use url::Url;
 
 use super::UaProfile;
@@ -59,8 +59,14 @@ pub(crate) fn build_browser_headers(profile: &UaProfile, _url: &str) -> header::
     );
 
     // ── Sec-Fetch headers (document-level navigation) ──────────────
-    h.insert("Sec-Fetch-Dest", header::HeaderValue::from_static("document"));
-    h.insert("Sec-Fetch-Mode", header::HeaderValue::from_static("navigate"));
+    h.insert(
+        "Sec-Fetch-Dest",
+        header::HeaderValue::from_static("document"),
+    );
+    h.insert(
+        "Sec-Fetch-Mode",
+        header::HeaderValue::from_static("navigate"),
+    );
     // "none" for direct entry (no referrer); switches to "same-origin"
     // or "cross-site" if we had a referrer chain.
     h.insert("Sec-Fetch-Site", header::HeaderValue::from_static("none"));
@@ -151,9 +157,7 @@ pub(crate) fn extract_meta(html: &str) -> String {
     let mut pos = 0;
     while let Some(m_idx) = scan_lower[pos..].find("<meta ") {
         let abs_idx = pos + m_idx;
-        let tag_end = scan_lower[abs_idx..]
-            .find('>')
-            .map(|e| abs_idx + e + 1);
+        let tag_end = scan_lower[abs_idx..].find('>').map(|e| abs_idx + e + 1);
         pos = abs_idx + 6; // move past "<meta "
 
         let Some(end) = tag_end else { continue };

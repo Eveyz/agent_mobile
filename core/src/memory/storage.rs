@@ -34,11 +34,13 @@ impl Storage {
         // Older databases may lack the prompt/model/metadata columns on
         // session_messages. Migrate in place; never drop user session tables
         // during startup.
-        let table_exists: bool = conn.query_row(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_messages'",
-            [],
-            |_| Ok(true),
-        ).unwrap_or(false);
+        let table_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='session_messages'",
+                [],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
 
         if table_exists {
             let mut stmt = conn.prepare("PRAGMA table_info(session_messages)")?;
@@ -662,7 +664,13 @@ impl Storage {
                  FROM reflection_file_operations ORDER BY created_at",
             )?;
             stmt.query_map([], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?
         };
@@ -677,7 +685,8 @@ impl Storage {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                let temp = path.with_extension(format!("reflection-recovery-{}.tmp", uuid::Uuid::new_v4()));
+                let temp = path
+                    .with_extension(format!("reflection-recovery-{}.tmp", uuid::Uuid::new_v4()));
                 std::fs::write(&temp, content)?;
                 std::fs::rename(temp, &path)?;
             } else if let Err(e) = std::fs::remove_file(&path)
@@ -685,10 +694,9 @@ impl Storage {
             {
                 return Err(e.into());
             }
-            self.db.lock().execute(
-                "DELETE FROM reflection_file_operations WHERE id = ?1",
-                [id],
-            )?;
+            self.db
+                .lock()
+                .execute("DELETE FROM reflection_file_operations WHERE id = ?1", [id])?;
         }
         Ok(())
     }
@@ -715,9 +723,7 @@ impl Storage {
                 &format!("ALTER TABLE {} ADD COLUMN {} {}", table, column, definition),
                 [],
             )
-            .with_context(|| {
-                format!("failed to add column {} to table {}", column, table)
-            })?;
+            .with_context(|| format!("failed to add column {} to table {}", column, table))?;
         }
         Ok(())
     }

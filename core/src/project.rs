@@ -4,7 +4,7 @@
 //! Sessions are created under the active project, allowing conversations
 //! to be grouped by codebase.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -52,9 +52,9 @@ impl Project {
 
 /// Default Documents directory for new empty projects.
 pub fn documents_dir() -> Result<PathBuf> {
-    dirs::document_dir().or_else(|| dirs::home_dir().map(|h| h.join("Documents"))).ok_or_else(|| {
-        anyhow::anyhow!("could not resolve Documents directory")
-    })
+    dirs::document_dir()
+        .or_else(|| dirs::home_dir().map(|h| h.join("Documents")))
+        .ok_or_else(|| anyhow::anyhow!("could not resolve Documents directory"))
 }
 
 /// Sanitize a project name into a safe path segment.

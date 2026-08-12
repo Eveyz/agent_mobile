@@ -5,16 +5,14 @@ use futures::StreamExt;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use crate::runtime::tool_orchestrator::ToolOrchestrator;
-use crate::client::streaming::{TokenAccumulator, ToolCallAccumulator};
 use crate::client::ClientCacheHint;
+use crate::client::streaming::{TokenAccumulator, ToolCallAccumulator};
 use crate::runtime::event::{Envelope, RunEvent};
 use crate::runtime::guard::EventGuard;
+use crate::runtime::tool_orchestrator::ToolOrchestrator;
 use crate::types::{CacheUsage, Message, MessageDelta, ReasoningState, StreamEvent, ToolCall};
 
-use super::{
-    CACHE_IDLE_WARN_SECS, ModelTurnFailure, RecoveryOutcome, Run, RunError, TurnOutcome,
-};
+use super::{CACHE_IDLE_WARN_SECS, ModelTurnFailure, RecoveryOutcome, Run, RunError, TurnOutcome};
 
 /// Gap between consecutive SSE events that warrants a live warn (ms).
 const LATENCY_GAP_WARN_MS: u64 = 2_000;
@@ -128,16 +126,15 @@ impl Run {
                 let message_id = partial
                     .message_id
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                let partial_message =
-                    if partial.text.trim().is_empty() && partial.thinking.trim().is_empty() {
-                        None
-                    } else {
-                        let content = crate::hygiene::wrap_thinking(
-                            &partial.thinking,
-                            partial.text.trim_end(),
-                        );
-                        Some(Message::assistant(&content))
-                    };
+                let partial_message = if partial.text.trim().is_empty()
+                    && partial.thinking.trim().is_empty()
+                {
+                    None
+                } else {
+                    let content =
+                        crate::hygiene::wrap_thinking(&partial.thinking, partial.text.trim_end());
+                    Some(Message::assistant(&content))
+                };
                 if let Some(message) = partial_message.as_ref() {
                     let visible = message.content.as_deref().unwrap_or_default();
                     self.append_conversation(Message::assistant(&format!(
@@ -173,7 +170,8 @@ impl Run {
 
         // Emit cache telemetry and update cumulative metrics
         if cache_usage.total() > 0 {
-            self.cache_metrics.record(cache_usage.hit_tokens, cache_usage.miss_tokens);
+            self.cache_metrics
+                .record(cache_usage.hit_tokens, cache_usage.miss_tokens);
             self.emit(RunEvent::CacheInfo {
                 hit_tokens: cache_usage.hit_tokens,
                 miss_tokens: cache_usage.miss_tokens,
@@ -232,10 +230,11 @@ impl Run {
                     // embedding model takes. The lock is then only held for
                     // the lightweight I/O + index update.
                     let model = { mem.lock().embedding_model().cloned() };
-                    let embedding = model
-                        .map(|model| model.embed_single(&text).unwrap_or_default());
+                    let embedding =
+                        model.map(|model| model.embed_single(&text).unwrap_or_default());
                     let m = mem.lock();
-                    let memory_session_id = self.session_id.as_deref().unwrap_or_else(|| m.session_id());
+                    let memory_session_id =
+                        self.session_id.as_deref().unwrap_or_else(|| m.session_id());
                     reflected_session_id = Some(memory_session_id.to_string());
                     let _ = m.store_conversation_for_session_precomputed(
                         memory_session_id,
@@ -271,13 +270,12 @@ impl Run {
                         }; // lock released here — consolidate() runs without it
                         // Run O(n²) dedup on tokio's blocking thread pool
                         // so it doesn't tie up an async worker for seconds.
-                        let result = tokio::task::spawn_blocking(move || {
-                            consolidator.consolidate()
-                        })
-                        .await
-                        .unwrap_or_else(|e| {
-                            Err(anyhow::anyhow!("consolidation panicked: {e}"))
-                        });
+                        let result =
+                            tokio::task::spawn_blocking(move || consolidator.consolidate())
+                                .await
+                                .unwrap_or_else(|e| {
+                                    Err(anyhow::anyhow!("consolidation panicked: {e}"))
+                                });
                         if let Ok(report) = result {
                             if report.deduped_recall > 0 || report.deduped_archival > 0 {
                                 tracing::info!(
@@ -386,7 +384,7 @@ impl Run {
                     turn_id: turn_id.clone(),
                     parent_call_id: None,
                     ts: chrono::Utc::now(),
-            event: RunEvent::ToolEnded {
+                    event: RunEvent::ToolEnded {
                         subagent_id: None,
                         call_id: cid.clone(),
                         name: String::new(),
@@ -434,7 +432,7 @@ impl Run {
                             turn_id: turn_id.clone(),
                             parent_call_id: Some(parent_call_id.to_string()),
                             ts: chrono::Utc::now(),
-            event: run_ev,
+                            event: run_ev,
                         });
                     }
                 })
@@ -510,10 +508,7 @@ impl Run {
             // PLAN-0016: spill oversized incidental output, store truncated + path
             // so resume does not re-inflate multi-MB shell logs into the model window.
             // Live UI already received the full body via ToolEnded above.
-            let spill_path = crate::paths::tool_spill_path(
-                self.session_id.as_deref(),
-                &call.id,
-            );
+            let spill_path = crate::paths::tool_spill_path(self.session_id.as_deref(), &call.id);
             let stored = crate::hygiene::prepare_tool_result_for_storage(
                 Some(call.function.name.as_str()),
                 result,
@@ -560,11 +555,10 @@ impl Run {
                     .active_step_id
                     .clone()
                     .or_else(|| {
-                        self.brain.todo_lists.with_active_mut(
-                            self.session_id.as_deref(),
-                            |l| l.ensure_active_step(),
-                        )
-                        .flatten()
+                        self.brain
+                            .todo_lists
+                            .with_active_mut(self.session_id.as_deref(), |l| l.ensure_active_step())
+                            .flatten()
                     })
                     .unwrap_or_else(|| "?".into());
                 let reason = if saw_abort {
@@ -730,12 +724,7 @@ impl Run {
                             // so we don't conflict with the stream borrow.
                             let _ = event_tx.send(self.wrap(RunEvent::ModelCallStarted));
                             let res = self
-                                .collect_stream(
-                                    s,
-                                    &event_tx,
-                                    &mut attempt_partial,
-                                    &turn_cancel,
-                                )
+                                .collect_stream(s, &event_tx, &mut attempt_partial, &turn_cancel)
                                 .await;
                             match res {
                                 Ok(r) => {
@@ -767,8 +756,8 @@ impl Run {
                         retry_checkpoint.merge_attempt(&attempt_partial);
                         tracing::warn!(attempt = stream_attempt, error = %err_msg, "stream attempt failed");
                         if stream_attempt < MAX_STREAM_RETRIES {
-                            let delay_ms = (1000u64 * 2u64.pow(stream_attempt))
-                                .min(MAX_RETRY_DELAY_MS);
+                            let delay_ms =
+                                (1000u64 * 2u64.pow(stream_attempt)).min(MAX_RETRY_DELAY_MS);
                             self.emit(RunEvent::Notice {
                                 code: "model_stream_retry".to_string(),
                                 severity: "warning".to_string(),
@@ -819,7 +808,9 @@ impl Run {
             };
 
             self.recovery_ctx.record_success();
-            self.hook_registry.lock().fire_after_model(&r.text, r.tool_calls.len());
+            self.hook_registry
+                .lock()
+                .fire_after_model(&r.text, r.tool_calls.len());
             return Ok(r);
         }
 
@@ -1087,9 +1078,8 @@ impl Run {
                         let gap_after_thinking = last_thinking_ms
                             .map(|t| since.saturating_sub(t))
                             .unwrap_or(since);
-                        let gap_after_text = last_text_ms
-                            .map(|t| since.saturating_sub(t))
-                            .unwrap_or(0);
+                        let gap_after_text =
+                            last_text_ms.map(|t| since.saturating_sub(t)).unwrap_or(0);
                         tracing::info!(
                             since_start_ms = since,
                             gap_after_last_thinking_ms = gap_after_thinking,
@@ -1134,13 +1124,19 @@ impl Run {
                     );
                     break;
                 }
-                StreamEvent::CacheUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens } => {
+                StreamEvent::CacheUsage {
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                } => {
                     cache_usage = CacheUsage {
                         hit_tokens: prompt_cache_hit_tokens.unwrap_or(0),
                         miss_tokens: prompt_cache_miss_tokens.unwrap_or(0),
                     };
                 }
-                StreamEvent::CompleteWithUsage { prompt_cache_hit_tokens, prompt_cache_miss_tokens } => {
+                StreamEvent::CompleteWithUsage {
+                    prompt_cache_hit_tokens,
+                    prompt_cache_miss_tokens,
+                } => {
                     stamp(
                         "complete_usage",
                         now,
@@ -1184,7 +1180,9 @@ impl Run {
                 Ok(calls) => calls,
                 Err(_) => {
                     tracing::error!("TURN: tool_calls accumulator panicked");
-                    return Err(anyhow::anyhow!("tool call accumulator panicked — incomplete SSE stream"));
+                    return Err(anyhow::anyhow!(
+                        "tool call accumulator panicked — incomplete SSE stream"
+                    ));
                 }
             }
         } else {
@@ -1253,10 +1251,7 @@ impl Run {
     pub(super) fn save_session_snapshot(&mut self) {
         self.refresh_context_snapshot();
 
-        let generation = self
-            .session_snapshot_gen
-            .fetch_add(1, Ordering::Relaxed)
-            + 1;
+        let generation = self.session_snapshot_gen.fetch_add(1, Ordering::Relaxed) + 1;
         let gen_arc = self.session_snapshot_gen.clone();
         let snapshot_lock = self.session_snapshot_lock.clone();
 
@@ -1387,14 +1382,8 @@ mod snapshot_tests {
             let path = path.clone();
             std::thread::spawn(move || {
                 queued.wait();
-                write_snapshot_if_current(
-                    &path,
-                    &[Message::user("stale")],
-                    1,
-                    &generation,
-                    &lock,
-                )
-                .unwrap();
+                write_snapshot_if_current(&path, &[Message::user("stale")], 1, &generation, &lock)
+                    .unwrap();
             })
         };
 
@@ -1412,7 +1401,13 @@ mod snapshot_tests {
 
 fn format_user_friendly_error(err: &str) -> String {
     let lower = err.to_lowercase();
-    if lower.contains("503") || lower.contains("service unavailable") || lower.contains("502") || lower.contains("bad gateway") || lower.contains("504") || lower.contains("gateway timeout") {
+    if lower.contains("503")
+        || lower.contains("service unavailable")
+        || lower.contains("502")
+        || lower.contains("bad gateway")
+        || lower.contains("504")
+        || lower.contains("gateway timeout")
+    {
         "The AI model service is temporarily unavailable or overloaded (returned a server 503/502 error). I tried to connect several times but it is still not responding. Please try again in a minute; this is usually a brief issue on the provider's side.".to_string()
     } else if lower.contains("429") || lower.contains("rate limit") {
         "The AI model service is currently rate-limiting requests (HTTP 429). I retried several times but it is still busy — please wait a moment and try again.".to_string()

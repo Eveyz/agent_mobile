@@ -458,27 +458,24 @@ pub fn extract_path_hint(partial_args: &str) -> Option<String> {
 }
 
 fn extract_json_string_after_key(s: &str, key: &str) -> Option<String> {
-    let mut rest = s;
-    while let Some(pos) = rest.find(key) {
-        rest = &rest[pos + key.len()..];
-        let trimmed = rest.trim_start();
-        let after_colon = trimmed.strip_prefix(':')?.trim_start();
-        let after_quote = after_colon.strip_prefix('"')?;
-        let mut out = String::new();
-        let mut chars = after_quote.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\\' => match chars.next() {
-                    Some(n) => out.push(n),
-                    None => return None, // incomplete escape
-                },
-                '"' => return Some(out), // complete string only
-                _ => out.push(c),
-            }
+    let pos = s.find(key)?;
+    let rest = &s[pos + key.len()..];
+    let trimmed = rest.trim_start();
+    let after_colon = trimmed.strip_prefix(':')?.trim_start();
+    let after_quote = after_colon.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = after_quote.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(n) => out.push(n),
+                None => return None, // incomplete escape
+            },
+            '"' => return Some(out), // complete string only
+            _ => out.push(c),
         }
-        // Incomplete string — wait for the closing quote before notifying.
-        return None;
     }
+    // Incomplete string — wait for the closing quote before notifying.
     None
 }
 
@@ -789,7 +786,10 @@ mod tool_preparing_tests {
             arguments_delta: Some(r#"""#.into()),
         });
         assert!(n3.is_some());
-        assert_eq!(n3.as_ref().unwrap().hint_path.as_deref(), Some("src/main.rs"));
+        assert_eq!(
+            n3.as_ref().unwrap().hint_path.as_deref(),
+            Some("src/main.rs")
+        );
 
         // Content deltas — no further notify
         let n4 = acc.push(StreamEvent::ToolCallDelta {

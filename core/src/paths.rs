@@ -12,7 +12,6 @@ pub fn get_memory_db_path() -> PathBuf {
     get_agverse_dir().join("memory.db")
 }
 
-
 /// Gets the run event logs directory. Usually `~/.agverse/runs/`.
 pub fn get_runs_dir() -> PathBuf {
     get_agverse_dir().join("runs")
@@ -162,7 +161,10 @@ mod tests {
         let session = session_dir(sid);
         assert!(session.ends_with("sessions/sess-a") || session.ends_with("sessions\\sess-a"));
         assert_eq!(prompt_dir(sid, pid), session.join(pid));
-        assert_eq!(prompt_images_dir(sid, pid), session.join(pid).join("images"));
+        assert_eq!(
+            prompt_images_dir(sid, pid),
+            session.join(pid).join("images")
+        );
         assert_eq!(
             session_messages_snapshot_path(sid),
             session.join("messages.json")

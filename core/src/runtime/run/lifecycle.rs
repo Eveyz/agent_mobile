@@ -56,9 +56,7 @@ impl Run {
         } else if is_goal_clear {
             "/goal clear".to_string()
         } else {
-            new_goal
-                .clone()
-                .unwrap_or_else(|| user_input.to_string())
+            new_goal.clone().unwrap_or_else(|| user_input.to_string())
         };
         let user_images = std::mem::take(&mut self.pending_user_images);
         self.append_conversation(
@@ -74,7 +72,12 @@ impl Run {
             let learn_content = if user_input.trim() == "/learn" {
                 "".to_string()
             } else {
-                user_input.trim().strip_prefix("/learn ").unwrap_or("").trim().to_string()
+                user_input
+                    .trim()
+                    .strip_prefix("/learn ")
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
             };
 
             let learn_prompt = if learn_content.is_empty() {
@@ -226,10 +229,7 @@ impl Run {
             if self
                 .brain
                 .todo_lists
-                .park_active_if_other_prompt(
-                    self.session_id.as_deref(),
-                    self.prompt_id.as_deref(),
-                )
+                .park_active_if_other_prompt(self.session_id.as_deref(), self.prompt_id.as_deref())
             {
                 self.emit_plans_updated();
             }
@@ -255,7 +255,8 @@ impl Run {
                 self.brain.todo_lists.clear_session("");
             }
             self.emit_plans_updated();
-            self.execution.sync_from_todos(&crate::todo::TodoList::new());
+            self.execution
+                .sync_from_todos(&crate::todo::TodoList::new());
         } else if is_plan_resume || crate::todo::is_explicit_plan_resume(trimmed) {
             use crate::todo::ResumeTarget;
             match crate::todo::parse_resume_target(trimmed) {
@@ -321,10 +322,10 @@ impl Run {
             self.apply_bare_continue_ask();
         } else if crate::todo::looks_like_detour(trimmed) {
             // Explicit side-channel (btw / quick question): park active so Final-block doesn't hijack.
-            let has_active_incomplete = self.brain.todo_lists.with_active(
-                self.session_id.as_deref(),
-                |list| list.has_incomplete(),
-            );
+            let has_active_incomplete = self
+                .brain
+                .todo_lists
+                .with_active(self.session_id.as_deref(), |list| list.has_incomplete());
             if has_active_incomplete {
                 let _ = self
                     .brain
@@ -387,7 +388,8 @@ impl Run {
             // ── Hot-reload configs ─────────────────────────────────
             // Ensure the active run dynamically picks up config changes
             // (e.g. user changes permission level mid-conversation).
-            self.permission_policy.update_from_config(&self.brain.config.permissions);
+            self.permission_policy
+                .update_from_config(&self.brain.config.permissions);
 
             // Re-render and update the tool catalog in context.
             // Cache the rendered string using the registry fingerprint to avoid
@@ -395,7 +397,10 @@ impl Run {
             let fp = self.registry.registry_fingerprint();
             let perm_mode = format!("{:?}", self.permission_policy.mode());
             let cache_key = format!("{perm_mode}|{fp}");
-            let needs_rebuild = self.tool_catalog_cache.as_ref().map_or(true, |(k, _)| k != &cache_key);
+            let needs_rebuild = self
+                .tool_catalog_cache
+                .as_ref()
+                .map_or(true, |(k, _)| k != &cache_key);
             if needs_rebuild {
                 let tool_defs = self.registry.tool_definitions();
                 let danger_map = super::build_danger_map(&tool_defs, &self.permission_policy);
@@ -431,8 +436,7 @@ impl Run {
                     // still has incomplete steps (goal-pinned or not).
                     if self.should_block_premature_final() {
                         self.execution.note_final_blocked();
-                        self.goal_continue_nudges =
-                            self.goal_continue_nudges.saturating_add(1);
+                        self.goal_continue_nudges = self.goal_continue_nudges.saturating_add(1);
                         let step = self
                             .execution
                             .active_step_id
@@ -456,9 +460,10 @@ impl Run {
                             let todos = self.session_todos();
                             let list = todos.lock();
                             !list.items.is_empty()
-                                && list.items.iter().all(|i| {
-                                    i.status == crate::todo::TodoStatus::Completed
-                                })
+                                && list
+                                    .items
+                                    .iter()
+                                    .all(|i| i.status == crate::todo::TodoStatus::Completed)
                         };
                         if all_done && self.execution.phase == ExecutionPhase::Verify {
                             self.execution.mark_verified_done();
@@ -688,7 +693,11 @@ impl Run {
         }
     }
 
-    pub(super) fn resolve_approval(&mut self, prompt_id: &str, choice: crate::permission::ApprovalChoice) {
+    pub(super) fn resolve_approval(
+        &mut self,
+        prompt_id: &str,
+        choice: crate::permission::ApprovalChoice,
+    ) {
         // Try the per-Run resolver first (used when ToolOrchestrator has
         // approval_resolver set, which is the new default path).
         if self.approval_resolver.resolve(prompt_id, choice.clone()) {
@@ -703,22 +712,22 @@ impl Run {
     }
 
     pub(super) fn resolve_input(&mut self, prompt_id: &str, answer: &str) {
-        let answers: crate::runtime::input::ClarificationAnswers =
-            match serde_json::from_str(answer) {
-                Ok(a) => a,
-                Err(e) => {
-                    // Accept a bare `{ "q": ["a"] }` map as answers.
-                    match serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(
-                        answer,
-                    ) {
-                        Ok(map) => crate::runtime::input::ClarificationAnswers { answers: map },
-                        Err(_) => {
-                            tracing::warn!(prompt_id, error = %e, "invalid clarification answer JSON");
-                            return;
-                        }
+        let answers: crate::runtime::input::ClarificationAnswers = match serde_json::from_str(
+            answer,
+        ) {
+            Ok(a) => a,
+            Err(e) => {
+                // Accept a bare `{ "q": ["a"] }` map as answers.
+                match serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(answer)
+                {
+                    Ok(map) => crate::runtime::input::ClarificationAnswers { answers: map },
+                    Err(_) => {
+                        tracing::warn!(prompt_id, error = %e, "invalid clarification answer JSON");
+                        return;
                     }
                 }
-            };
+            }
+        };
 
         if self.input_resolver.resolve(prompt_id, answers.clone()) {
             self.emit(RunEvent::InputResolved {

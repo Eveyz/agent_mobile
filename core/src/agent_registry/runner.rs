@@ -9,13 +9,13 @@ use crate::{
     memory::{embedding::EmbeddingModel, storage::Storage},
     mode::AgentMode,
     permission::PermissionConfig,
-    runtime::{supervisor::ProcessSupervisor, Brain},
+    runtime::{Brain, supervisor::ProcessSupervisor},
     session::SessionManager,
     skills::SkillManager,
     subagent::Subagent,
     tools::{
-        subagent::{re_wire_subagent_tools_with_skills, ApprovalRouting},
         ToolRegistry,
+        subagent::{ApprovalRouting, re_wire_subagent_tools_with_skills},
     },
     types::EventSender,
 };

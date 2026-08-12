@@ -95,10 +95,8 @@ impl AgentDef {
         let tools_json: String = row.get("tools")?;
         let rules_json: String = row.get("permission_rules")?;
 
-        let skills: Vec<String> =
-            serde_json::from_str(&skills_json).unwrap_or_default();
-        let tools: Vec<String> =
-            serde_json::from_str(&tools_json).unwrap_or_default();
+        let skills: Vec<String> = serde_json::from_str(&skills_json).unwrap_or_default();
+        let tools: Vec<String> = serde_json::from_str(&tools_json).unwrap_or_default();
         let permission_rules: serde_json::Value =
             serde_json::from_str(&rules_json).unwrap_or_default();
 
@@ -358,10 +356,7 @@ pub fn build_model_config(def: &AgentDef, config: &Config) -> ModelConfig {
             def.model
         );
     }
-    config
-        .default_model()
-        .cloned()
-        .unwrap_or_default()
+    config.default_model().cloned().unwrap_or_default()
 }
 
 /// Parse a permission-mode string (case-insensitive) into a [`PermissionMode`].

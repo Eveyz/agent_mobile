@@ -3,7 +3,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
     agent_registry::{AgentDef, CustomAgentInvocation, CustomAgentRunner},
@@ -161,7 +161,7 @@ fn format_agent_task(input: &Value) -> String {
 mod tests {
     use serde_json::json;
 
-    use super::{format_agent_task, FrozenCustomAgentConfig};
+    use super::{FrozenCustomAgentConfig, format_agent_task};
     use crate::{agent_registry::AgentDef, permission::PermissionConfig};
 
     #[test]

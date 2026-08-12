@@ -1,6 +1,5 @@
 //! Shared utility functions used across the crate.
 
-
 /// Find the largest valid UTF-8 character boundary at or before `idx`.
 /// Prevents panics when slicing strings at arbitrary byte offsets.
 pub fn floor_char_boundary(s: &str, mut idx: usize) -> usize {

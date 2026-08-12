@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
-use reqwest::cookie::Jar;
 use rand::Rng;
+use reqwest::cookie::Jar;
 use serde_json::{Value, json};
 
 use super::Tool;
@@ -357,9 +357,7 @@ Use when you need to retrieve and analyze web content."
 
         // ── Redirect info ───────────────────────────────────────────
         if url_to_fetch != final_url {
-            output.push_str(&format!(
-                "Redirected: {url_to_fetch} → {final_url}\n\n"
-            ));
+            output.push_str(&format!("Redirected: {url_to_fetch} → {final_url}\n\n"));
         }
 
         output.push_str(&format!(
