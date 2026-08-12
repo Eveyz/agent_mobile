@@ -9,6 +9,7 @@ default = ["embeddings"]
 embeddings = ["dep:fastembed"]
 
 [dependencies]
+agent-protocol = { path = "../crates/agent-protocol" }
 base64 = "0.22"
 sha2 = "0.10"
 hex = "0.4"

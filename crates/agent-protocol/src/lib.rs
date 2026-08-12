@@ -1,0 +1,313 @@
+//! Stable, serializable types shared by agent runtimes, hosts, and bindings.
+//!
+//! This crate deliberately has no async runtime, HTTP, filesystem, or database
+//! dependencies. Provider and host adapters translate their native values at
+//! this boundary.
+
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+impl fmt::Display for Role {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::System => write!(f, "system"),
+            Self::User => write!(f, "user"),
+            Self::Assistant => write!(f, "assistant"),
+            Self::Tool => write!(f, "tool"),
+        }
+    }
+}
+
+fn serialize_content<S>(content: &Option<String>, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match content {
+        Some(content) => serializer.serialize_str(content),
+        None => serializer.serialize_str(""),
+    }
+}
+
+fn deserialize_content<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match Option::<String>::deserialize(deserializer)? {
+        Some(value) if value.is_empty() => Ok(None),
+        other => Ok(other),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReasoningState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+}
+
+impl ReasoningState {
+    pub fn from_text(text: impl Into<String>) -> Self {
+        let text = text.into();
+        if text.is_empty() {
+            Self::default()
+        } else {
+            Self {
+                text: Some(text),
+                ..Self::default()
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.as_ref().is_none_or(String::is_empty)
+            && self.encrypted_content.as_ref().is_none_or(String::is_empty)
+            && self.signature.as_ref().is_none_or(String::is_empty)
+            && self.summary.as_ref().is_none_or(String::is_empty)
+    }
+
+    pub fn has_opaque_blob(&self) -> bool {
+        self.encrypted_content
+            .as_ref()
+            .is_some_and(|value| !value.is_empty())
+            || self
+                .signature
+                .as_ref()
+                .is_some_and(|value| !value.is_empty())
+    }
+}
+
+/// Legacy image locator retained during protocol extraction.
+///
+/// Hosts should prefer the opaque URI in `url`. The filesystem-specific
+/// `path` field remains for source compatibility until artifact migration.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageAttachment {
+    pub path: String,
+    pub mime_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Message {
+    pub role: Role,
+    #[serde(
+        serialize_with = "serialize_content",
+        deserialize_with = "deserialize_content"
+    )]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default, skip_serializing)]
+    pub reasoning: Option<ReasoningState>,
+    #[serde(default, skip_serializing)]
+    pub images: Option<Vec<ImageAttachment>>,
+}
+
+impl Message {
+    fn new(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: Some(content.into()),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            model: None,
+            metadata: None,
+            reasoning: None,
+            images: None,
+        }
+    }
+
+    pub fn system(content: &str) -> Self {
+        Self::new(Role::System, content)
+    }
+
+    pub fn user(content: &str) -> Self {
+        Self::new(Role::User, content)
+    }
+
+    pub fn user_with_model(content: &str, model: &str) -> Self {
+        let mut message = Self::user(content);
+        message.model = Some(model.to_owned());
+        message
+    }
+
+    pub fn assistant(content: &str) -> Self {
+        Self::new(Role::Assistant, content)
+    }
+
+    pub fn assistant_with_tools(content: &str, tool_calls: Vec<ToolCall>) -> Self {
+        let mut message = Self::assistant(content);
+        message.tool_calls = Some(tool_calls);
+        message
+    }
+
+    pub fn tool(tool_call_id: String, content: String, tool_name: Option<String>) -> Self {
+        let mut message = Self::new(Role::Tool, content);
+        message.tool_call_id = Some(tool_call_id);
+        message.name = tool_name;
+        message
+    }
+
+    pub fn with_reasoning(mut self, reasoning: ReasoningState) -> Self {
+        if !reasoning.is_empty() {
+            self.reasoning = Some(reasoning);
+        }
+        self
+    }
+
+    pub fn with_images(mut self, images: Vec<ImageAttachment>) -> Self {
+        if !images.is_empty() {
+            self.images = Some(images);
+        }
+        self
+    }
+
+    pub fn token_count(&self) -> usize {
+        let mut count = 4;
+        if let Some(content) = &self.content {
+            count += content.len() / 4;
+        }
+        if let Some(tool_calls) = &self.tool_calls {
+            for call in tool_calls {
+                count += call.function.name.len() / 4;
+                count += call.function.arguments.len() / 4;
+                count += 10;
+            }
+        }
+        if let Some(reasoning) = &self.reasoning {
+            count += reasoning.text.as_ref().map_or(0, |value| value.len() / 4);
+            count += reasoning
+                .encrypted_content
+                .as_ref()
+                .map_or(0, |value| value.len() / 4);
+            count += reasoning
+                .signature
+                .as_ref()
+                .map_or(0, |value| value.len() / 4);
+        }
+        count
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub call_type: String,
+    pub function: FunctionCall,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FunctionCall {
+    pub name: String,
+    pub arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub tool_type: String,
+    pub function: FunctionSchema,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FunctionSchema {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ModelStreamEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ReasoningBlob {
+        encrypted_content: Option<String>,
+        signature: Option<String>,
+        summary: Option<String>,
+    },
+    ToolCallDelta {
+        index: usize,
+        id: Option<String>,
+        function_name: Option<String>,
+        arguments_delta: Option<String>,
+    },
+    Done,
+    CacheUsage {
+        prompt_cache_hit_tokens: Option<u64>,
+        prompt_cache_miss_tokens: Option<u64>,
+    },
+    CompleteWithUsage {
+        prompt_cache_hit_tokens: Option<u64>,
+        prompt_cache_miss_tokens: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CacheUsage {
+    pub hit_tokens: u64,
+    pub miss_tokens: u64,
+}
+
+impl CacheUsage {
+    pub fn total(&self) -> u64 {
+        self.hit_tokens + self.miss_tokens
+    }
+
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.total();
+        if total == 0 {
+            0.0
+        } else {
+            self.hit_tokens as f64 / total as f64
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolExecutionMode {
+    Sequential,
+    #[default]
+    Parallel,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MessageDelta {
+    Thinking(String),
+    Text(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolResultRecord {
+    pub tool_call_id: String,
+    pub tool_name: String,
+    pub result: String,
+    pub is_error: bool,
+}

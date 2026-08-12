@@ -56,8 +56,8 @@ pub use tokio_util::sync::CancellationToken;
 pub use tools::{Tool, ToolRegistry, ToolUpdateFn, build_tool_by_name};
 pub use types::{
     AgentEvent, AgentState, EventReceiver, EventSender, FunctionCall, FunctionSchema,
-    ImageAttachment, Message, MessageDelta, ReasoningState, Role, StreamEvent, ToolCall,
-    ToolDefinition, ToolExecutionMode, ToolResultRecord,
+    ImageAttachment, Message, MessageDelta, ModelStreamEvent, ReasoningState, Role, StreamEvent,
+    ToolCall, ToolDefinition, ToolExecutionMode, ToolResultRecord,
 };
 
 // New harness modules

@@ -24,7 +24,7 @@ artifact storage, provider configuration, or device-specific tools.
 - [x] Record the legacy source with the `legacy-baseline` tag.
 - [ ] Establish formatting, lint, and test CI.
 - [ ] Add public main-loop contract coverage.
-- [ ] Extract serializable protocol data with legacy re-exports.
+- [x] Extract serializable protocol data with legacy re-exports.
 - [ ] Introduce typed public errors and opaque `ArtifactRef`.
 
 ## Required checks
