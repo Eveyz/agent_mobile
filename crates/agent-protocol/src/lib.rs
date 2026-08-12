@@ -446,6 +446,10 @@ pub struct ToolOutcome {
     pub artifacts: Vec<ArtifactRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub metadata: BTreeMap<String, serde_json::Value>,
+    /// Optional host-defined clarification required before the outcome can be
+    /// returned to the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_request: Option<InputRequest>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -599,7 +603,7 @@ pub enum RuntimeCommand {
     Resume,
     Cancel,
     Steer {
-        message: Message,
+        message: Box<Message>,
     },
     ResolveApproval {
         prompt_id: PromptId,

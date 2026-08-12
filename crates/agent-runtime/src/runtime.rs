@@ -342,7 +342,7 @@ struct PartialToolCall {
 
 enum TurnControl {
     Continue,
-    Complete(Message),
+    Complete(Box<Message>),
     Cancelled,
 }
 
@@ -391,7 +391,7 @@ impl Worker {
                     self.transition(RunState::Completed).await;
                     self.checkpoint().await;
                     self.emit(RuntimeEvent::RunCompleted {
-                        final_message: message,
+                        final_message: *message,
                     })
                     .await;
                     return;
@@ -469,7 +469,7 @@ impl Worker {
                         match command {
                             Some(RuntimeCommand::Cancel) | None => return Ok(TurnControl::Cancelled),
                             Some(RuntimeCommand::Steer { message }) => {
-                                self.pending_steers.push(message);
+                                self.pending_steers.push(*message);
                                 turn_cancel.cancel();
                                 return Ok(TurnControl::Continue);
                             }
@@ -546,7 +546,7 @@ impl Worker {
         })
         .await;
         if tool_calls.is_empty() {
-            return Ok(TurnControl::Complete(assistant));
+            return Ok(TurnControl::Complete(Box::new(assistant)));
         }
         self.execute_tools(tool_calls, &catalog).await?;
         self.checkpoint().await;
@@ -558,6 +558,8 @@ impl Worker {
         calls: Vec<ToolCall>,
         catalog: &[ToolDefinition],
     ) -> Result<(), RuntimeError> {
+        self.snapshot.write().await.pending_tools = calls.clone();
+        self.checkpoint().await;
         for call in calls {
             if self.cancellation.is_cancelled() {
                 return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false));
@@ -603,7 +605,7 @@ impl Worker {
                 metadata: self.metadata.clone(),
             };
             let invocation = self.dependencies.tools.invoke(call.clone(), context);
-            let outcome = tokio::select! {
+            let mut outcome = tokio::select! {
                 _ = self.cancellation.cancelled() => ToolOutcome {
                     kind: ToolOutcomeKind::Cancelled,
                     content: "tool execution cancelled".into(),
@@ -625,6 +627,15 @@ impl Worker {
                     }
                 }
             };
+            if let Some(request) = outcome.input_request.take() {
+                let answer = self.await_input(request).await?;
+                outcome
+                    .metadata
+                    .insert("input_answer".into(), answer.clone());
+                if outcome.content.is_empty() {
+                    outcome.content = answer.to_string();
+                }
+            }
             self.record_tool_outcome(call, outcome).await;
         }
         Ok(())
@@ -645,6 +656,11 @@ impl Worker {
             outcome.content,
             Some(call.function.name),
         ));
+        self.snapshot
+            .write()
+            .await
+            .pending_tools
+            .retain(|pending| pending.id != call.id);
         self.checkpoint().await;
         self.emit(RuntimeEvent::ToolEnded {
             call_id: call.id,
@@ -678,7 +694,7 @@ impl Worker {
                         self.transition(RunState::Running).await;
                         return Ok(matches!(choice, ApprovalChoice::AllowOnce | ApprovalChoice::AllowRun));
                     }
-                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(message),
+                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(*message),
                     Some(RuntimeCommand::Cancel) | None => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
                     Some(_) => {}
                 }
@@ -696,7 +712,36 @@ impl Worker {
                         self.transition(RunState::Running).await;
                         return Ok(());
                     }
-                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(message),
+                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(*message),
+                    Some(RuntimeCommand::Cancel) | None => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+
+    async fn await_input(
+        &mut self,
+        mut request: agent_protocol::InputRequest,
+    ) -> Result<serde_json::Value, RuntimeError> {
+        if request.prompt_id.is_empty() {
+            request.prompt_id = uuid::Uuid::new_v4().to_string();
+        }
+        let prompt_id = request.prompt_id.clone();
+        self.transition(RunState::AwaitingInput).await;
+        self.snapshot.write().await.pending_input = Some(request.clone());
+        self.emit(RuntimeEvent::InputRequired { request }).await;
+        loop {
+            tokio::select! {
+                _ = self.cancellation.cancelled() => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
+                command = self.command_rx.recv() => match command {
+                    Some(RuntimeCommand::ResolveInput { prompt_id: resolved, answer }) if resolved == prompt_id => {
+                        self.snapshot.write().await.pending_input = None;
+                        self.emit(RuntimeEvent::InputResolved { prompt_id }).await;
+                        self.transition(RunState::Running).await;
+                        return Ok(answer);
+                    }
+                    Some(RuntimeCommand::Steer { message }) => self.pending_steers.push(*message),
                     Some(RuntimeCommand::Cancel) | None => return Err(runtime_error(ErrorCode::Cancelled, "run cancelled", false)),
                     Some(_) => {}
                 }

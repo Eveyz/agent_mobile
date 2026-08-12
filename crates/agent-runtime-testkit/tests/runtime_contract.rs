@@ -1,13 +1,21 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use agent_protocol::{
-    ErrorCode, FunctionSchema, Message, ModelSettings, ModelStreamEvent, RunState, RuntimeEvent,
-    StartRunRequest, ToolCapability, ToolDefinition, ToolOutcome,
+    ApprovalChoice, ErrorCode, FunctionSchema, InputRequest, Message, ModelRequest, ModelSettings,
+    ModelStreamEvent, RunState, RuntimeCommand, RuntimeError, RuntimeEvent, StartRunRequest,
+    ToolCall, ToolCapability, ToolDefinition, ToolOutcome,
 };
-use agent_runtime::{AgentRuntime, RuntimeConfig};
+use agent_runtime::{
+    AgentRuntime, ModelStream, ModelTransport, PolicyDecision, RuntimeConfig, ToolPolicy,
+};
 use agent_runtime_testkit::{
     EventCollector, FakeToolHost, InMemoryContextProvider, ScriptedModel, error,
 };
+use async_trait::async_trait;
+use futures::stream;
+use tokio_util::sync::CancellationToken;
 
 fn config() -> RuntimeConfig {
     RuntimeConfig::new(ModelSettings {
@@ -16,6 +24,30 @@ fn config() -> RuntimeConfig {
         max_output_tokens: Some(1_024),
         max_iterations: 8,
     })
+}
+
+fn tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        tool_type: "function".into(),
+        function: FunctionSchema {
+            name: "lookup".into(),
+            description: "lookup".into(),
+            parameters: serde_json::json!({}),
+        },
+        capabilities: vec![ToolCapability::Read],
+    }
+}
+
+fn tool_turn() -> Vec<ModelStreamEvent> {
+    vec![
+        ModelStreamEvent::ToolCallDelta {
+            index: 0,
+            id: Some("call-1".into()),
+            function_name: Some("lookup".into()),
+            arguments_delta: Some("{\"id\":1}".into()),
+        },
+        ModelStreamEvent::Done,
+    ]
 }
 
 fn request(input: &str) -> StartRunRequest {
@@ -71,16 +103,7 @@ async fn tool_call_continues_into_a_second_model_turn() {
             ModelStreamEvent::Done,
         ],
     ]);
-    let definition = ToolDefinition {
-        tool_type: "function".into(),
-        function: FunctionSchema {
-            name: "lookup".into(),
-            description: "lookup".into(),
-            parameters: serde_json::json!({}),
-        },
-        capabilities: vec![ToolCapability::Read],
-    };
-    let tools = FakeToolHost::new(vec![definition]).outcome(
+    let tools = FakeToolHost::new(vec![tool_definition()]).outcome(
         "lookup",
         ToolOutcome {
             content: "record".into(),
@@ -116,6 +139,216 @@ async fn tool_call_continues_into_a_second_model_turn() {
                     && message.content.as_deref() == Some("record")
             })
     );
+}
+
+#[derive(Clone)]
+struct HangingThenTextModel {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl ModelTransport for HangingThenTextModel {
+    async fn stream(
+        &self,
+        _request: ModelRequest,
+        _cancellation: CancellationToken,
+    ) -> Result<ModelStream, RuntimeError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            Ok(Box::pin(stream::pending()))
+        } else {
+            Ok(Box::pin(stream::iter([
+                Ok(ModelStreamEvent::TextDelta("steered".into())),
+                Ok(ModelStreamEvent::Done),
+            ])))
+        }
+    }
+}
+
+#[tokio::test]
+async fn cancel_interrupts_an_active_model_stream() {
+    let model = HangingThenTextModel {
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let runtime = AgentRuntime::builder()
+        .model(model)
+        .config(config())
+        .build()
+        .unwrap();
+    let run = runtime.start(request("wait")).await.unwrap();
+    let mut receiver = run.subscribe();
+    run.command(RuntimeCommand::Cancel).unwrap();
+    let events = EventCollector::until_terminal(&mut receiver).await;
+    assert!(matches!(
+        events.last().unwrap().event,
+        RuntimeEvent::RunCancelled { .. }
+    ));
+}
+
+#[tokio::test]
+async fn steer_interrupts_the_turn_and_is_injected_next() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = HangingThenTextModel {
+        calls: calls.clone(),
+    };
+    let runtime = AgentRuntime::builder()
+        .model(model)
+        .config(config())
+        .build()
+        .unwrap();
+    let run = runtime.start(request("wait")).await.unwrap();
+    let mut receiver = run.subscribe();
+    run.command(RuntimeCommand::Steer {
+        message: Box::new(Message::user("new direction")),
+    })
+    .unwrap();
+    let events = EventCollector::until_terminal(&mut receiver).await;
+    assert!(matches!(
+        events.last().unwrap().event,
+        RuntimeEvent::RunCompleted { .. }
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(
+        run.snapshot()
+            .await
+            .unwrap()
+            .conversation
+            .iter()
+            .any(|message| message.content.as_deref() == Some("new direction"))
+    );
+}
+
+#[tokio::test]
+async fn maximum_iterations_is_a_typed_terminal_failure() {
+    let model = ScriptedModel::new([tool_turn()]);
+    let tools =
+        FakeToolHost::new(vec![tool_definition()]).outcome("lookup", ToolOutcome::default());
+    let mut limited = config();
+    limited.model.max_iterations = 1;
+    let runtime = AgentRuntime::builder()
+        .model(model)
+        .tools(tools)
+        .config(limited)
+        .build()
+        .unwrap();
+    let run = runtime.start(request("loop")).await.unwrap();
+    let mut receiver = run.subscribe();
+    let events = EventCollector::until_terminal(&mut receiver).await;
+    assert!(matches!(
+        &events.last().unwrap().event,
+        RuntimeEvent::RunFailed { error } if error.code == ErrorCode::Protocol
+    ));
+}
+
+struct AskPolicy;
+
+impl ToolPolicy for AskPolicy {
+    fn evaluate(&self, _call: &ToolCall, _capabilities: &[ToolCapability]) -> PolicyDecision {
+        PolicyDecision::Ask {
+            reason: "confirm".into(),
+        }
+    }
+}
+
+async fn approval_case(
+    choice: ApprovalChoice,
+) -> (Vec<agent_protocol::EventEnvelope>, FakeToolHost) {
+    let model = ScriptedModel::new([
+        tool_turn(),
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Done,
+        ],
+    ]);
+    let tools = FakeToolHost::new(vec![tool_definition()]).outcome(
+        "lookup",
+        ToolOutcome {
+            content: "ok".into(),
+            ..ToolOutcome::default()
+        },
+    );
+    let runtime = AgentRuntime::builder()
+        .model(model)
+        .tools(tools.clone())
+        .policy(AskPolicy)
+        .config(config())
+        .build()
+        .unwrap();
+    let run = runtime.start(request("approve")).await.unwrap();
+    let mut receiver = run.subscribe();
+    let prompt_id = loop {
+        let event = receiver.recv().await.unwrap();
+        if let RuntimeEvent::ApprovalRequired { request } = event.event {
+            break request.prompt_id;
+        }
+    };
+    run.command(RuntimeCommand::ResolveApproval { prompt_id, choice })
+        .unwrap();
+    (EventCollector::until_terminal(&mut receiver).await, tools)
+}
+
+#[tokio::test]
+async fn approval_allow_invokes_tool_and_deny_returns_error_to_model() {
+    let (allowed, allowed_tools) = approval_case(ApprovalChoice::AllowOnce).await;
+    assert_eq!(allowed_tools.calls().len(), 1);
+    assert!(
+        allowed
+            .iter()
+            .any(|event| matches!(event.event, RuntimeEvent::ApprovalResolved { .. }))
+    );
+
+    let (denied, denied_tools) = approval_case(ApprovalChoice::Deny).await;
+    assert!(denied_tools.calls().is_empty());
+    assert!(denied.iter().any(|event| matches!(
+        &event.event,
+        RuntimeEvent::ToolEnded { result, .. } if result.is_error
+    )));
+}
+
+#[tokio::test]
+async fn clarification_input_resolves_into_structured_tool_metadata() {
+    let model = ScriptedModel::new([
+        tool_turn(),
+        vec![
+            ModelStreamEvent::TextDelta("done".into()),
+            ModelStreamEvent::Done,
+        ],
+    ]);
+    let tools = FakeToolHost::new(vec![tool_definition()]).outcome(
+        "lookup",
+        ToolOutcome {
+            input_request: Some(InputRequest {
+                prompt_id: "question-1".into(),
+                prompt: "Which?".into(),
+                schema: None,
+            }),
+            ..ToolOutcome::default()
+        },
+    );
+    let runtime = AgentRuntime::builder()
+        .model(model)
+        .tools(tools)
+        .config(config())
+        .build()
+        .unwrap();
+    let run = runtime.start(request("ask")).await.unwrap();
+    let mut receiver = run.subscribe();
+    loop {
+        let event = receiver.recv().await.unwrap();
+        if matches!(event.event, RuntimeEvent::InputRequired { .. }) {
+            break;
+        }
+    }
+    run.command(RuntimeCommand::ResolveInput {
+        prompt_id: "question-1".into(),
+        answer: serde_json::json!("A"),
+    })
+    .unwrap();
+    let events = EventCollector::until_terminal(&mut receiver).await;
+    assert!(events.iter().any(|event| matches!(
+        &event.event,
+        RuntimeEvent::ToolEnded { result, .. }
+            if result.metadata.get("input_answer") == Some(&serde_json::json!("A"))
+    )));
 }
 
 #[tokio::test]

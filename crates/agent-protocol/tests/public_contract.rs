@@ -93,7 +93,7 @@ fn events_classify_transient_and_durable_output() {
 fn commands_cover_runtime_control_without_product_concepts() {
     let commands = [
         RuntimeCommand::Steer {
-            message: Message::user("change course"),
+            message: Box::new(Message::user("change course")),
         },
         RuntimeCommand::Cancel,
         RuntimeCommand::ResolveApproval {

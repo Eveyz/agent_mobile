@@ -1,0 +1,37 @@
+# Architecture
+
+The host owns product coordination and persistence. The runtime receives an
+initial history or checkpoint and produces structured events and a complete
+snapshot; it never writes either one.
+
+```mermaid
+flowchart TB
+    Host["Flutter / Server / Other Host"] --> Coordinator["Host Coordinator"]
+    Coordinator --> Runtime["agent-runtime"]
+    Runtime --> Protocol["agent-protocol"]
+    Runtime --> Provider["ModelTransport Adapter"]
+    Runtime --> Tools["ToolHost Adapter"]
+    Runtime --> Context["ContextProvider Adapter"]
+    Coordinator --> Persistence["Optional Persistence Adapter"]
+```
+
+## Stable seams
+
+- `ModelTransport` turns a typed request into a cancellable event stream.
+- `ToolHost` supplies a catalog, opaque scheduling hints, and structured tool
+  outcomes. Runtime policy sees only host-declared generic capabilities.
+- `ContextProvider` supplies dynamic product context without teaching the
+  runtime about memory, skills, devices, or workspaces.
+- `RuntimeEvent` carries transient streaming updates and durable recovery
+  points. `RunSnapshot` is the host-persistable checkpoint.
+
+`AgentRuntime` owns immutable dependencies. Each `RunHandle` exposes only an
+event subscription, commands, cancellation, identity, and snapshot access.
+Dropping the last handle cancels its worker.
+
+## Persistence boundary
+
+A coordinator should persist durable events by `(run_id, sequence)` and save a
+snapshot when it sees `CheckpointUpdated`. Token deltas and other transient
+progress must never wait for network or disk writes. A terminal event is
+emitted only after the final checkpoint.

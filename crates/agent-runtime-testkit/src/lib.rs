@@ -14,9 +14,11 @@ use async_trait::async_trait;
 use futures::stream;
 use tokio_util::sync::CancellationToken;
 
+type ScriptedTurn = Result<Vec<ModelStreamEvent>, RuntimeError>;
+
 #[derive(Clone, Default)]
 pub struct ScriptedModel {
-    script: Arc<Mutex<VecDeque<Result<Vec<ModelStreamEvent>, RuntimeError>>>>,
+    script: Arc<Mutex<VecDeque<ScriptedTurn>>>,
     requests: Arc<Mutex<Vec<ModelRequest>>>,
 }
 

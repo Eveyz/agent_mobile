@@ -1,9 +1,8 @@
 # Build
 /target
 
-# Config with secrets (covers both root and per-app copies)
-config.toml
-app/config.toml
+# Local secrets
+.env
 
 # IDE
 .idea/
@@ -15,33 +14,8 @@ app/config.toml
 # OS
 Thumbs.db
 
-# Memory database
-*.db
-*.db-wal
-*.db-shm
-
-# Downloaded models (fastembed cache)
-.cache/
-.deepseek
-.agverse
-.agent_core_history
-.fastembed_cache
-test.md
-CLAUDE.md
-.kunsdd
-.codebuddy
-.cursor
-
-evals/out/
-jobs
-/harbor
-__pycache__
-
-# Agents
+# Local agent clients
 .agents
 .antigravitycli
 .claude
 .workbuddy
-
-# Node
-node_modules/
