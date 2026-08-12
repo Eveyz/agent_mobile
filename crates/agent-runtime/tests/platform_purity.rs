@@ -1,6 +1,10 @@
 #[test]
 fn runtime_source_has_no_platform_or_provider_access() {
-    let source = include_str!("../src/lib.rs");
+    let source = [
+        include_str!("../src/lib.rs"),
+        include_str!("../src/runtime.rs"),
+    ]
+    .join("\n");
     let forbidden = [
         concat!("req", "west"),
         concat!("std", "::fs"),

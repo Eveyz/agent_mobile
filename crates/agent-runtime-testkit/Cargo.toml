@@ -1,0 +1,18 @@
+[package]
+name = "agent-runtime-testkit"
+version = "0.1.0"
+edition = "2024"
+description = "Deterministic adapters and contract assertions for agent-runtime"
+license = "MIT"
+
+[dependencies]
+agent-protocol = { path = "../agent-protocol" }
+agent-runtime = { path = "../agent-runtime" }
+async-trait = "0.1"
+futures = "0.3"
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tokio-util = "0.7.18"
+
+[lints.rust]
+unsafe_code = "forbid"

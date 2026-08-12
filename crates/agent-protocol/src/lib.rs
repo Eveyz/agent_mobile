@@ -505,6 +505,52 @@ pub enum RunState {
     Failed,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunSnapshot {
+    pub run_id: RunId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default)]
+    pub state: RunState,
+    #[serde(default)]
+    pub iteration: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_window: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_approval: Option<ApprovalRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_input: Option<InputRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_tools: Vec<ToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steering_queue: Vec<Message>,
+    #[serde(default)]
+    pub context_tokens: usize,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+/// Everything the runtime needs to start a run. Persistence owners load these
+/// values before crossing the runtime boundary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartRunRequest {
+    pub input: Message,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<RunSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
 impl RunState {
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Cancelled | Self::Failed)
@@ -658,8 +704,22 @@ impl RuntimeEvent {
         match self {
             Self::ModelTextDelta { .. }
             | Self::ModelReasoningDelta { .. }
-            | Self::ToolProgress { .. } => EventDurability::Transient,
-            _ => EventDurability::Durable,
+            | Self::ToolProgress { .. }
+            | Self::TurnStarted { .. }
+            | Self::ToolStarted { .. } => EventDurability::Transient,
+            Self::RunStarted
+            | Self::StateChanged { .. }
+            | Self::MessageEnded { .. }
+            | Self::ToolEnded { .. }
+            | Self::ApprovalRequired { .. }
+            | Self::ApprovalResolved { .. }
+            | Self::InputRequired { .. }
+            | Self::InputResolved { .. }
+            | Self::ContextCompacted { .. }
+            | Self::CheckpointUpdated
+            | Self::RunCompleted { .. }
+            | Self::RunCancelled { .. }
+            | Self::RunFailed { .. } => EventDurability::Durable,
         }
     }
 }

@@ -3,9 +3,6 @@ members = [
     "crates/agent-protocol",
     "crates/agent-runtime",
     "crates/agent-provider-openai",
-    "core",
-    "cli",
-    "gateway",
-    "app/src-tauri"
+    "crates/agent-runtime-testkit"
 ]
 resolver = "2"

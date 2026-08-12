@@ -8,12 +8,16 @@ use std::sync::Arc;
 
 use agent_protocol::{
     ContextRequest, DynamicContext, ErrorCode, ModelRequest, ModelSettings, ModelStreamEvent,
-    RuntimeError, ToolCall, ToolCatalogContext, ToolDefinition, ToolInvocationContext, ToolOutcome,
-    ToolProgress, ToolSchedulingHint,
+    RuntimeError, ToolCall, ToolCapability, ToolCatalogContext, ToolDefinition,
+    ToolInvocationContext, ToolOutcome, ToolProgress, ToolSchedulingHint,
 };
 use async_trait::async_trait;
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
+
+mod runtime;
+
+pub use runtime::{AgentRuntime, AgentRuntimeBuilder, RunHandle, RuntimeConfig};
 
 pub type ModelStream =
     Pin<Box<dyn Stream<Item = Result<ModelStreamEvent, RuntimeError>> + Send + 'static>>;
@@ -100,6 +104,28 @@ pub trait ContextProvider: Send + Sync {
         &self,
         request: ContextRequest,
     ) -> Result<DynamicContext, RuntimeError>;
+}
+
+/// A generic authorization seam. The runtime reasons only about the host's
+/// declared capabilities; it never parses shell commands, paths, or tool names.
+pub trait ToolPolicy: Send + Sync {
+    fn evaluate(&self, call: &ToolCall, capabilities: &[ToolCapability]) -> PolicyDecision;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyDecision {
+    Allow,
+    Deny { reason: String },
+    Ask { reason: String },
+}
+
+#[derive(Default)]
+pub struct AllowAllPolicy;
+
+impl ToolPolicy for AllowAllPolicy {
+    fn evaluate(&self, _call: &ToolCall, _capabilities: &[ToolCapability]) -> PolicyDecision {
+        PolicyDecision::Allow
+    }
 }
 
 #[derive(Default)]
