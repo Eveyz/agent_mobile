@@ -164,6 +164,8 @@ pub enum RunEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_after: Option<usize>,
     },
+    /// The host may now obtain a complete, in-memory run checkpoint.
+    CheckpointUpdated,
     Error {
         message: String,
     },
