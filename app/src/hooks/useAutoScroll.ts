@@ -1,0 +1,248 @@
+import { useEffect, useRef, useCallback, useState, useLayoutEffect } from 'react';
+import {
+  decideStickAfterScroll,
+  isNearBottom as isNearBottomMetrics,
+  maxScrollTop as maxScrollTopMetrics,
+  pinnedScrollTop,
+} from './scrollPin';
+
+interface UseAutoScrollOptions {
+  /** When these change, pin to bottom if stick-to-bottom is enabled (new message, session switch). */
+  deps: unknown[];
+  /** Used to distinguish content growth from intentional user scrolling. */
+  isProcessing: boolean;
+}
+
+function maxScrollTop(el: HTMLElement): number {
+  return maxScrollTopMetrics(el.scrollHeight, el.clientHeight);
+}
+
+function isNearBottom(el: HTMLElement): boolean {
+  return isNearBottomMetrics(el.scrollTop, el.scrollHeight, el.clientHeight);
+}
+
+/**
+ * Stick-to-bottom scrolling for the chat history pane.
+ *
+ * Important edge cases this handles:
+ * - Never assign `scrollTop = scrollHeight` (can overshoot); always clamp to maxScroll.
+ * - Correct BOTH undershoot (content grew) and overshoot (content shrank after
+ *   markdown/code remounts). Undershoot-only left a blank viewport until the
+ *   user nudged the scrollbar.
+ * - Do not infer "user scrolled up" from scrollTop deltas — height shrinks
+ *   look identical to scrolling up and falsely disable sticking.
+ * - Ignore scroll events caused by our own programmatic pins.
+ * - Keep `isAtBottom` geometric (distance from bottom), never couple it to
+ *   stick-to-bottom. Wheel-up releases follow, but must not force-show the
+ *   jump button when the viewport is still near the latest content.
+ * - Wheel/touch-up releases stick immediately; scroll must not re-stick while
+ *   still in the soft near zone (that felt like "too much gravity" during stream).
+ */
+export function useAutoScroll<
+  T extends HTMLElement,
+  U extends HTMLElement = HTMLDivElement,
+>(options: UseAutoScrollOptions) {
+  const { deps, isProcessing } = options;
+  const scrollRef = useRef<T | null>(null);
+  const contentRef = useRef<U | null>(null);
+  const [isAtBottom, setIsAtBottom] = useState(true);
+
+  /** When true, keep the viewport pinned to the latest content. */
+  const stickToBottom = useRef(true);
+  /** Suppress scroll-listener side effects while we pin programmatically. */
+  const programmaticScroll = useRef(false);
+  const clearProgrammaticRaf = useRef<number | null>(null);
+  /** Coalesce ResizeObserver bursts into one pin before the next paint. */
+  const resizePinRaf = useRef<number | null>(null);
+
+  const markProgrammatic = useCallback(() => {
+    programmaticScroll.current = true;
+    if (clearProgrammaticRaf.current != null) {
+      cancelAnimationFrame(clearProgrammaticRaf.current);
+    }
+    // Clear after the scroll event from this write has had a chance to fire.
+    clearProgrammaticRaf.current = requestAnimationFrame(() => {
+      clearProgrammaticRaf.current = requestAnimationFrame(() => {
+        programmaticScroll.current = false;
+        clearProgrammaticRaf.current = null;
+      });
+    });
+  }, []);
+
+  /** Button visibility is geometric only — independent of stick-to-bottom. */
+  const syncAtBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+    setIsAtBottom(isNearBottom(el));
+  }, []);
+
+  const pinToBottom = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+    markProgrammatic();
+    el.scrollTop = maxScrollTop(el);
+    setIsAtBottom(true);
+  }, [markProgrammatic]);
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
+    // Always re-enable stick first so a no-op (ref not mounted yet, e.g.
+    // EmptyState → ChatArea) still leaves stick on for the next layout pin.
+    stickToBottom.current = true;
+    setIsAtBottom(true);
+
+    const el = scrollRef.current;
+    if (!el || el.clientHeight === 0) return;
+
+    const top = maxScrollTop(el);
+    markProgrammatic();
+    if (behavior === 'auto' || behavior === 'instant') {
+      el.scrollTop = top;
+    } else {
+      el.scrollTo({ top, behavior: 'smooth' });
+      // Smooth can be interrupted by the next stream frame — snap once as fallback.
+      requestAnimationFrame(() => {
+        if (!scrollRef.current || !stickToBottom.current) return;
+        markProgrammatic();
+        scrollRef.current.scrollTop = maxScrollTop(scrollRef.current);
+        setIsAtBottom(true);
+      });
+    }
+  }, [markProgrammatic]);
+
+  const applyPin = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const next = pinnedScrollTop(
+      el.scrollTop,
+      el.scrollHeight,
+      el.clientHeight,
+      stickToBottom.current,
+    );
+    if (next != null) {
+      markProgrammatic();
+      el.scrollTop = next;
+    }
+    // Pin writes are ignored by the scroll listener (programmatic), so sync
+    // the floating-button flag here whenever we are sticking near bottom.
+    syncAtBottom();
+  }, [markProgrammatic, syncAtBottom]);
+
+  // Non-streaming updates (new entry, session switch, stream end): pin once in layout.
+  // If the user has left the bottom, still refresh the jump-button flag from geometry
+  // so a stale isAtBottom=false cannot outlive being visually docked.
+  useLayoutEffect(() => {
+    if (stickToBottom.current) {
+      pinToBottom();
+    } else {
+      syncAtBottom();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [...deps, isProcessing]);
+
+  // Content height can shrink after markdown/code remounts (often right as
+  // streaming ends) without a scroll event. ResizeObserver catches real layout
+  // changes and coalesces them into one pre-paint pin instead of polling every
+  // animation frame for the full duration of a run.
+  useEffect(() => {
+    const content = contentRef.current;
+    if (!content || typeof ResizeObserver === 'undefined') return;
+    const schedulePin = () => {
+      if (resizePinRaf.current != null) return;
+      resizePinRaf.current = requestAnimationFrame(() => {
+        resizePinRaf.current = null;
+        applyPin();
+      });
+    };
+    const ro = new ResizeObserver(schedulePin);
+    ro.observe(content);
+    return () => {
+      ro.disconnect();
+      if (resizePinRaf.current != null) {
+        cancelAnimationFrame(resizePinRaf.current);
+        resizePinRaf.current = null;
+      }
+    };
+    // Re-attach when the chat pane remounts (EmptyState → ChatArea / session switch).
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [applyPin, ...deps]);
+
+  useEffect(() => () => {
+    if (clearProgrammaticRaf.current != null) {
+      cancelAnimationFrame(clearProgrammaticRaf.current);
+      clearProgrammaticRaf.current = null;
+    }
+  }, []);
+
+  // User intent + near-bottom tracking.
+  // Re-bind when processing/deps change so the listener attaches after EmptyState → ChatArea.
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+
+    let touchLastY: number | null = null;
+
+    // Release auto-follow only. Never force-show the jump button here — a
+    // trackpad nudge at the true bottom used to flip isAtBottom false with no
+    // scroll event, leaving the chevron stuck until the user clicked it.
+    const leaveBottom = () => {
+      stickToBottom.current = false;
+      setIsAtBottom(isNearBottom(el));
+    };
+
+    const handleScroll = () => {
+      if (programmaticScroll.current) return;
+      const next = decideStickAfterScroll(
+        el.scrollTop,
+        el.scrollHeight,
+        el.clientHeight,
+        stickToBottom.current,
+        isProcessing,
+      );
+      if (!next) return;
+      stickToBottom.current = next.stickToBottom;
+      setIsAtBottom(next.isAtBottom);
+    };
+
+    // Wheel up is the reliable "user wants to leave the bottom" signal.
+    // Do not use scrollTop deltas — height shrinks look identical to scrolling up.
+    const handleWheel = (e: WheelEvent) => {
+      if (e.deltaY < 0) leaveBottom();
+    };
+
+    const handleTouchStart = (e: TouchEvent) => {
+      touchLastY = e.touches[0]?.clientY ?? null;
+    };
+
+    const handleTouchMove = (e: TouchEvent) => {
+      // Finger moving down → content scrolls up. Release stick immediately;
+      // waiting for the soft threshold fails while the stream pin loop fights.
+      const y = e.touches[0]?.clientY;
+      if (y == null || touchLastY == null) return;
+      if (y - touchLastY > 4) leaveBottom();
+      touchLastY = y;
+    };
+
+    const handleTouchEnd = () => {
+      touchLastY = null;
+    };
+
+    el.addEventListener('scroll', handleScroll, { passive: true });
+    el.addEventListener('wheel', handleWheel, { passive: true });
+    el.addEventListener('touchstart', handleTouchStart, { passive: true });
+    el.addEventListener('touchmove', handleTouchMove, { passive: true });
+    el.addEventListener('touchend', handleTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', handleTouchEnd, { passive: true });
+
+    return () => {
+      el.removeEventListener('scroll', handleScroll);
+      el.removeEventListener('wheel', handleWheel);
+      el.removeEventListener('touchstart', handleTouchStart);
+      el.removeEventListener('touchmove', handleTouchMove);
+      el.removeEventListener('touchend', handleTouchEnd);
+      el.removeEventListener('touchcancel', handleTouchEnd);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isProcessing, ...deps]);
+
+  return { scrollRef, contentRef, scrollToBottom, isAtBottom };
+}

@@ -1,0 +1,23 @@
+.search-tool-result {
+  font-size: 13px !important;
+}
+.search-tool-result h1, .search-tool-result h2, .search-tool-result h3, .search-tool-result h4, .search-tool-result h5, .search-tool-result h6 {
+  font-size: 14px !important;
+  margin: 10px 0 6px 0 !important;
+  line-height: 1.4 !important;
+  font-weight: 600 !important;
+}
+.search-tool-result * {
+  font-size: 13px !important;
+}
+.scrollable-markdown {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+/* Keep search results readable (not mono code panel) */
+.tool-io-panel .search-tool-result {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--text-primary);
+}

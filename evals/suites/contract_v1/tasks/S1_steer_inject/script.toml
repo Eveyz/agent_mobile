@@ -1,0 +1,7 @@
+[[steps]]
+type = "tool_calls"
+tools = [{ name = "shell", arguments = { command = "sleep 2; echo obsolete" } }]
+
+[[steps]]
+type = "text"
+text = "steered ok"
